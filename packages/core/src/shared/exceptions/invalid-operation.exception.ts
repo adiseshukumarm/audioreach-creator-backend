@@ -6,12 +6,11 @@
 import {DomainException} from './domain-exception.js';
 
 /**
- * Thrown when an operation cannot proceed due to invalid input or state.
+ * Thrown when an operation cannot proceed due to an invalid operation or state.
  * Maps to HTTP 400 in the API layer.
  *
  * @example
- * throw new InvalidOperationException('Project name is required');
- * throw new InvalidOperationException('Invalid ID', { id: 'abc' });
+ * throw new InvalidOperationException('A session is already active');
  */
 export class InvalidOperationException extends DomainException {
   readonly errorCode = 'INVALID_OPERATION';
