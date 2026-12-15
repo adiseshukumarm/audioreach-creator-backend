@@ -24,7 +24,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)) {
     );
     return 1;
   }
-  const exitCode = await withFunctionTraceLogger(logging.traceLogger, () =>
+  const exitCode = await withFunctionTraceLogger(logging.logger, () =>
     traceDebugFunction('main', {argv}, async () => {
       let conversionExitCode = 0;
 
@@ -46,10 +46,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)) {
             `${renderHelp(parsed.topic, provider.available)}\n`,
           );
           logging.logger.logInfo({
-            eventName: 'help_displayed',
+            eventName: 'cli.help.displayed',
             component: 'acdb-convert',
             tag: 'cli-lifecycle',
-            timestamp: new Date(),
             description: 'Displayed command usage information.',
           });
           return 0;
@@ -62,10 +61,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)) {
         }
 
         logging.logger.logInfo({
-          eventName: 'conversion_succeeded',
+          eventName: 'conversion.run.succeeded',
           component: 'acdb-convert',
           tag: 'conversion',
-          timestamp: new Date(),
           description: 'Conversion completed successfully.',
         });
       } catch (error) {
@@ -73,10 +71,12 @@ export async function main(argv: readonly string[] = process.argv.slice(2)) {
         const normalized =
           error instanceof Error ? error : new Error(String(error));
         logging.logger.logError({
-          eventName: 'conversion_failed',
+          eventName:
+            error instanceof CliUsageError
+              ? 'cli.invocation.failed'
+              : 'conversion.run.failed',
           component: 'acdb-convert',
           tag: 'conversion',
-          timestamp: new Date(),
           description: normalized.message,
           error: normalized,
         });

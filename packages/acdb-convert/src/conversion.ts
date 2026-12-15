@@ -117,11 +117,10 @@ async function uploadBinaryPair(
           .join('; ');
         if (issueSummary) {
           logger.logWarn({
-            eventName: 'upload_reported_issues',
+            eventName: 'conversion.upload.reported',
             component: 'acdb-convert',
             tag: 'conversion',
             description: issueSummary,
-            timestamp: new Date(),
           });
         }
       }
@@ -157,12 +156,14 @@ async function cleanupConversion(
               await action();
             } catch (error) {
               cleanupErrors.push({label, error});
+              const normalizedError =
+                error instanceof Error ? error : new Error(String(error));
               logger.logWarn({
-                eventName: 'conversion_cleanup_failed',
+                eventName: 'conversion.cleanup.failed',
                 component: 'acdb-convert',
                 tag: 'conversion',
-                description: `${label}: ${error instanceof Error ? error.message : String(error)}`,
-                timestamp: new Date(),
+                description: `${label}: ${normalizedError.message}`,
+                error: normalizedError,
               });
             }
           },
@@ -320,6 +321,13 @@ export async function convertForward(
           conversionError,
         );
       }
+
+      logger.logInfo({
+        eventName: 'conversion.forward.completed',
+        description: `Forward conversion completed. Output directory: ${path.resolve(output.directory)}`,
+        component: 'acdb-convert',
+        tag: 'conversion',
+      });
     },
   );
 }
@@ -433,6 +441,13 @@ export async function convertReverse(
           conversionError,
         );
       }
+
+      logger.logInfo({
+        eventName: 'conversion.reverse.completed',
+        description: `Reverse conversion completed. Output directory: ${path.resolve(output.directory)}`,
+        component: 'acdb-convert',
+        tag: 'conversion',
+      });
     },
   );
 }

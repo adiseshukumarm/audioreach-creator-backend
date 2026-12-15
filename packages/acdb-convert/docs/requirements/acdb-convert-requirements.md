@@ -261,21 +261,37 @@ document the removed `--json` or `--arc-format` options.
 
 The CLI must use the existing ARC Pino-based structured logging infrastructure.
 Every conversion command must report a success record to console output after
-all outputs have been published. Every conversion failure and invalid
-invocation must report a failure record and useful diagnostic to console and
-return a non-zero status. Log fields and level mapping must follow the backend
-logger conventions. Each log record must include `msg`, `action`, `component`,
-`tag`, `timestamp`, and `description`; error records must also include the
-`Error` object. Console output must include info and higher levels, while the
-per-run file retains trace and higher levels, matching ARC logger routing. The
-CLI must not use the ARC SQLite logging transport.
+all outputs have been published when the configured level includes `info`.
+Every conversion failure and invalid invocation must report a failure record
+when the configured level includes `error`, provide a useful diagnostic, and
+return a non-zero status. Log fields and level mapping must follow the Phase 1
+logging contract in `docs/logging`: `eventName`, `description`, `component`,
+`tag`, and a timestamp assigned by the logger (except the captured startup
+time), with producer identity added by the logger. The CLI must not add legacy
+`source` or `action` fields. Error records must also include the `Error`
+object. One configured log level must control both console and file output; the
+default is `info`. The CLI must not use the ARC SQLite logging transport.
 
 #### FR-CLI-17: Per-invocation log file
 
-Every CLI process invocation must create a new log file named
-`acdb-convert-log-<mmddyy-HHmmss>.log`, using the local time when the process
-starts. Each file belongs to one invocation and must not append to or reuse a
-previous invocation's file.
+Every CLI process invocation must use a log file named
+`acdb-convert-log-<mmddyy-HHmmss>.log` directly under
+`logs/acdb-convert` in the same per-user application-data directory as
+`database.db`. The timestamp uses local time captured when the process starts.
+Each file record must use the format
+`<time> :: <level> :: <tag> :: <component> :: <eventName> :: <description>\n\t<error.message>\n\t<error.stack>`;
+the final two lines are present only when the record has an error. Console and
+file records must use the same format. `<time>` must use local time in
+`dd-MM-yyyy HH:mm:ss.SSS` format.
+
+#### FR-CLI-18: Configurable CLI log level
+
+The CLI must read the optional `acdb-convert.config.json` file beside
+`database.db`. Its `logLevel` property accepts `trace`, `debug`, `info`, `warn`,
+`error`, `fatal`, or `silent` and applies to both console and file output. If
+the file or property is absent, the CLI must use `info`. Invalid JSON or an
+unsupported `logLevel` must produce a useful startup diagnostic and a non-zero
+exit status.
 
 ### 3.4 Distributable folder integrity
 
@@ -368,8 +384,7 @@ distribution decisions in [acdb-convert-design.md](../design/acdb-convert-design
 without the SQLite logging transport, so help and invalid invocations do not
 need a logging database.
 
-**OQ-3 (resolved):** Store per-invocation log files in
-`logs/acdb-convert` under the same per-user application-data directory as
-`database.db`, derived from the API's `getDatabasePath('database.db')` helper.
-Create a unique per-run subdirectory and keep the required timestamped
-basename unchanged to avoid collisions between simultaneous invocations.
+**OQ-3 (resolved):** Store log files directly in `logs/acdb-convert` under the
+same per-user application-data directory as `database.db`, derived from the
+API's `getDatabasePath('database.db')` helper. Use the local start time in the
+required timestamped basename.

@@ -229,34 +229,47 @@ input tree directory.
 
 The CLI uses the existing `@arc/logger` Pino factory and transports, without
 bootstrapping Nest or creating the SQLite logging data source. Its Pino logger
-runs at `trace`; `ConsoleTransport` routes `info` and higher to the console,
-and `FileTransport` routes `trace` and higher to the run log. This keeps
-conversion logs aligned with ARC's existing level mapping and structured
-records while making help and invalid invocations independent of any database.
+uses the configured log level for both console and file output; the default is
+`info`. At the default level, Debug function traces are suppressed while info,
+warning, and error records remain available. Help and invalid invocations
+remain independent of any database.
 
-The recommended log root is a `logs/acdb-convert` directory under the same
-per-user application-data directory as `database.db`. The CLI derives that
-directory from the API's `getDatabasePath('database.db')` helper, so logs stay
-writable in workspace installs and standalone distributions and remain
-outside the distributable and conversion output directories. The user
-approved this per-user log location; OQ-3 is resolved.
+The log root is a `logs/acdb-convert` directory under the same per-user
+application-data directory as `database.db`. The CLI derives that directory
+from the API's `getDatabasePath('database.db')` helper, so logs stay writable in
+workspace installs and standalone distributions and remain outside the
+distributable and conversion output directories. The log file is placed
+directly in this directory.
 
 At process start, before parsing options or displaying help, the CLI captures
 local time and formats the required basename as
-`acdb-convert-log-<mmddyy-HHmmss>.log`. It creates a unique per-run subdirectory
-under the log root (using a collision-resistant directory name) and configures
-`FileTransport` with that directory and the required basename. Separate run
-directories let simultaneous invocations in the same second keep the exact
-required filename without appending to or reusing another invocation's file.
-The CLI writes a startup record immediately, ensuring that the new file is
-created even for help and invalid invocations.
+`acdb-convert-log-<mmddyy-HHmmss>.log`, and writes it directly under the log
+root. For example, on Windows the path is
+`%LOCALAPPDATA%\audioreach-creator\logs\acdb-convert\acdb-convert-log-121426-171456.log`.
+
+The optional `acdb-convert.config.json` file is stored beside `database.db`.
+Its `logLevel` property configures both the console and file thresholds. If the
+file or property is absent, the CLI uses `info`. Accepted values are `trace`,
+`debug`, `info`, `warn`, `error`, `fatal`, and `silent`.
+
+Console and file records use the same format
+`<time> :: <level> :: <tag> :: <component> :: <eventName> :: <description>\n\t<error.message>\n\t<error.stack>`.
+`<time>` uses local time in `dd-MM-yyyy HH:mm:ss.SSS` format. The final two
+lines are present only when the record has an error. The CLI emits its startup
+record when the configured level includes `info`.
 
 The CLI sends structured records through `PinoLogService`; records include
-`msg`, `action`, `component`, `tag`, `timestamp`, and `description`, and identify
-their `source` as `CLI`. Failures include an `Error` object so the existing
-Pino serializer records its message and stack. A conversion success record is
-written only after all outputs have been published. Invalid invocations and
-conversion failures produce an error record and useful console diagnostic.
+`eventName`, `description`, `component`, `tag`, a timestamp normally assigned
+by the logging service, and the CLI producer identity. The startup record uses
+the timestamp captured when the CLI started. Event names use lowercase dotted
+`<domain>.<operation>.<outcome>` values. The CLI does not supply legacy
+`source` or `action` fields. Failures include an `Error` object so the Pino
+serializer records its message and stack. Forward and reverse conversion each
+log a direction-specific completion event after output publication and
+cleanup; the description includes the absolute output directory. The CLI also
+writes an overall success record after the conversion function returns.
+Invalid invocations and conversion failures produce an error record and useful
+console diagnostic.
 Before exit, the CLI flushes the Pino logger so buffered file records are
 written. If it cannot create the log directory or file, it writes the startup
 failure directly to stderr and exits non-zero before conversion work begins.

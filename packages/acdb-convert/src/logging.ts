@@ -4,10 +4,10 @@
  */
 
 import {randomUUID} from 'node:crypto';
-import {mkdir} from 'node:fs/promises';
+import {mkdir, readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {traceDebugFunction, withFunctionTraceLogger} from '@arc/core';
-import type {Logger, LogData} from '@arc/core';
+import type {Logger} from '@arc/core';
 import {
   AsyncLocalStorageLogContextProvider,
   ConsoleTransport,
@@ -15,10 +15,27 @@ import {
   LoggerFactory,
   PinoLogService,
 } from '@arc/logger';
-import type {LogProducerIdentity} from '@arc/logger';
+import type {
+  LogProducerIdentity,
+  PinoTransportConfig,
+  TransportConfig,
+} from '@arc/logger';
 import {getDatabasePath} from '@arc/api/dist/infrastructure-wrapper/database/database-path.js';
 
 const CLI_SERVICE_NAME = 'acdb-convert';
+const CONFIG_FILE_NAME = 'acdb-convert.config.json';
+const DEFAULT_LOG_LEVEL = 'info';
+const LOG_LEVELS = [
+  'trace',
+  'debug',
+  'info',
+  'warn',
+  'error',
+  'fatal',
+  'silent',
+] as const;
+
+type CliLogLevel = (typeof LOG_LEVELS)[number];
 
 const cliProducerIdentity: LogProducerIdentity = Object.freeze({
   serviceName: CLI_SERVICE_NAME,
@@ -27,86 +44,185 @@ const cliProducerIdentity: LogProducerIdentity = Object.freeze({
 
 const cliLogContext = new AsyncLocalStorageLogContextProvider();
 
-class CliLogger implements Logger {
-  constructor(private readonly inner: PinoLogService) {
-    traceDebugFunction('CliLogger.constructor', {inner}, () => this, inner);
-  }
+async function readCliLogLevel(configPath: string): Promise<CliLogLevel> {
+  return traceDebugFunction(
+    'readCliLogLevel',
+    {configPath},
+    async () => {
+      let configContents: string;
+      try {
+        configContents = await readFile(configPath, 'utf8');
+      } catch (error) {
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          'code' in error &&
+          error.code === 'ENOENT'
+        ) {
+          return DEFAULT_LOG_LEVEL;
+        }
+        throw new Error(`Unable to read CLI configuration at ${configPath}.`, {
+          cause: error,
+        });
+      }
 
-  logVerbose(data: LogData): void {
-    traceDebugFunction(
-      'CliLogger.logVerbose',
-      {data},
-      () => this.inner.logVerbose(this.withSource(data)),
-      this.inner,
-    );
-  }
+      let config: unknown;
+      try {
+        config = JSON.parse(configContents) as unknown;
+      } catch (error) {
+        throw new Error(`Invalid JSON in CLI configuration at ${configPath}.`, {
+          cause: error,
+        });
+      }
 
-  logDebug(data: LogData): void {
-    traceDebugFunction(
-      'CliLogger.logDebug',
-      {data},
-      () => this.inner.logDebug(this.withSource(data)),
-      this.inner,
-    );
-  }
+      if (
+        typeof config !== 'object' ||
+        config === null ||
+        Array.isArray(config)
+      ) {
+        throw new Error(
+          `Invalid CLI configuration at ${configPath}: expected a JSON object.`,
+        );
+      }
 
-  logInfo(data: LogData): void {
-    traceDebugFunction(
-      'CliLogger.logInfo',
-      {data},
-      () => this.inner.logInfo(this.withSource(data)),
-      this.inner,
-    );
-  }
+      const configuredLevel = (config as Record<string, unknown>)['logLevel'];
+      if (configuredLevel === undefined) return DEFAULT_LOG_LEVEL;
+      if (typeof configuredLevel !== 'string') {
+        throw new Error(
+          `Invalid "logLevel" in ${configPath}: expected one of ${LOG_LEVELS.join(', ')}.`,
+        );
+      }
 
-  logWarn(data: LogData): void {
-    traceDebugFunction(
-      'CliLogger.logWarn',
-      {data},
-      () => this.inner.logWarn(this.withSource(data)),
-      this.inner,
-    );
-  }
+      const normalizedLevel = configuredLevel.trim().toLowerCase();
+      if (LOG_LEVELS.includes(normalizedLevel as CliLogLevel)) {
+        return normalizedLevel as CliLogLevel;
+      }
+      throw new Error(
+        `Invalid "logLevel" in ${configPath}: expected one of ${LOG_LEVELS.join(', ')}.`,
+      );
+    },
+    bootstrapLogger,
+  );
+}
 
-  logError(data: LogData): void {
-    traceDebugFunction(
-      'CliLogger.logError',
-      {data},
-      () => this.inner.logError(this.withSource(data)),
-      this.inner,
-    );
-  }
+function formatLogRecord(serializedRecord: string): string {
+  return traceDebugFunction(
+    'formatLogRecord',
+    {serializedRecord},
+    () => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(serializedRecord) as unknown;
+      } catch {
+        return ` ::  ::  ::  ::  :: ${formatTextField(serializedRecord.trim())}\n`;
+      }
 
-  logCritical(data: LogData): void {
-    traceDebugFunction(
-      'CliLogger.logCritical',
-      {data},
-      () => this.inner.logCritical(this.withSource(data)),
-      this.inner,
-    );
-  }
+      if (typeof parsed !== 'object' || parsed === null) {
+        return ` ::  ::  ::  ::  :: ${formatTextField(String(parsed))}\n`;
+      }
 
-  private withSource(data: LogData): LogData & {action: string} {
-    return traceDebugFunction(
-      'CliLogger.withSource',
-      {data},
-      () => ({...data, source: 'CLI', action: data.eventName}),
-      this.inner,
-    );
-  }
+      const record = parsed as Record<string, unknown>;
+      const time = formatLocalLogTime(record['timestamp'], record['time']);
+      const fields = [
+        time,
+        record['level'],
+        record['tag'],
+        record['component'],
+        record['eventName'],
+        record['description'] ?? record['msg'],
+      ];
+      const error = record['error'];
+      const errorRecord =
+        typeof error === 'object' && error !== null
+          ? (error as Record<string, unknown>)
+          : undefined;
+      const errorLines = errorRecord
+        ? [
+            '',
+            `\t${formatErrorField(errorRecord['message'])}`,
+            `\t${formatErrorField(errorRecord['stack'])}`,
+          ].join('\n')
+        : '';
+      return `${fields.map(formatTextField).join(' :: ')}${errorLines}\n`;
+    },
+    bootstrapLogger,
+  );
+}
+
+function formatLocalLogTime(timestamp: unknown, fallbackTime: unknown): string {
+  return traceDebugFunction(
+    'formatLocalLogTime',
+    {timestamp, fallbackTime},
+    () => {
+      const timestampDate =
+        typeof timestamp === 'string' || typeof timestamp === 'number'
+          ? new Date(timestamp)
+          : undefined;
+      const fallbackDate =
+        typeof fallbackTime === 'number' ? new Date(fallbackTime) : undefined;
+      const date =
+        timestampDate && Number.isFinite(timestampDate.getTime())
+          ? timestampDate
+          : fallbackDate;
+      if (!date || !Number.isFinite(date.getTime())) return '';
+
+      const twoDigits = (value: number): string =>
+        String(value).padStart(2, '0');
+      const localDate =
+        `${twoDigits(date.getDate())}-${twoDigits(date.getMonth() + 1)}-` +
+        date.getFullYear();
+      const localTime =
+        `${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}:` +
+        `${twoDigits(date.getSeconds())}.` +
+        String(date.getMilliseconds()).padStart(3, '0');
+      return `${localDate} ${localTime}`;
+    },
+    bootstrapLogger,
+  );
+}
+
+function formatErrorField(value: unknown): string {
+  return traceDebugFunction(
+    'formatErrorField',
+    {value},
+    () => {
+      if (value === undefined || value === null) return '';
+      const text =
+        typeof value === 'string'
+          ? value
+          : (JSON.stringify(value) ?? String(value));
+      return text.replace(/\r\n?/g, '\n').replace(/\n/g, '\n\t');
+    },
+    bootstrapLogger,
+  );
+}
+
+function formatTextField(value: unknown): string {
+  return traceDebugFunction(
+    'formatTextField',
+    {value},
+    () => {
+      if (value === undefined || value === null) return '';
+      const text =
+        typeof value === 'string'
+          ? value
+          : (JSON.stringify(value) ?? String(value));
+      return text.replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+    },
+    bootstrapLogger,
+  );
 }
 
 export interface CliLogging {
   readonly logger: Logger;
-  readonly traceLogger: Logger;
   readonly logFilePath: string;
   flush(): Promise<void>;
 }
 
 const bootstrapLogger = new PinoLogService(
   new LoggerFactory().createLogger({
-    level: 'trace',
-    transports: [{transport: new ConsoleTransport(), level: 'debug'}],
+    level: 'info',
+    transports: [{transport: new ConsoleTransport(), level: 'info'}],
   }),
   cliProducerIdentity,
   cliLogContext,
@@ -147,55 +263,73 @@ async function createCliLoggingInternal(): Promise<CliLogging> {
     async () => {
       const startedAt = new Date();
       const timestamp = formatTimestamp(startedAt);
-      const logRoot = path.join(
-        path.dirname(getDatabasePath('database.db')),
-        'logs',
-        'acdb-convert',
-      );
-      const runDirectory = path.join(
-        logRoot,
-        `${timestamp}-${process.pid}-${randomUUID()}`,
-      );
-      await mkdir(runDirectory, {recursive: true});
+      const appDataDirectory = path.dirname(getDatabasePath('database.db'));
+      const configPath = path.join(appDataDirectory, CONFIG_FILE_NAME);
+      const logLevel = await readCliLogLevel(configPath);
+      const logRoot = path.join(appDataDirectory, 'logs', 'acdb-convert');
+      await mkdir(logRoot, {recursive: true});
 
       const consoleTransport = new ConsoleTransport();
       const fileTransport = new FileTransport();
+      const formattedConsoleTransport = {
+        create(config: TransportConfig): PinoTransportConfig {
+          const destination = consoleTransport.create(config);
+          const flushableDestination = destination.stream as
+            typeof destination.stream & {flushSync?: () => void};
+          const stream: PinoTransportConfig['stream'] & {
+            flushSync(): void;
+          } = {
+            write(message: string) {
+              destination.stream.write(formatLogRecord(message));
+            },
+            flushSync() {
+              flushableDestination.flushSync?.();
+            },
+          };
+          return {level: config.level, stream};
+        },
+      };
+      const formattedFileTransport = {
+        create(config: TransportConfig): PinoTransportConfig {
+          const destination = fileTransport.create(config);
+          const write = destination.stream.write.bind(destination.stream);
+          destination.stream.write = (message: string) =>
+            write(formatLogRecord(message));
+          return destination;
+        },
+      };
+      const filename = `acdb-convert-log-${timestamp}.log`;
       const pinoLogger = new LoggerFactory().createLogger({
-        level: 'trace',
+        level: logLevel,
         transports: [
-          {transport: consoleTransport, level: 'info'},
+          {transport: formattedConsoleTransport, level: logLevel},
           {
-            transport: fileTransport,
-            level: 'trace',
+            transport: formattedFileTransport,
+            level: logLevel,
             options: {
-              logsDir: runDirectory,
-              filename: `acdb-convert-log-${timestamp}.log`,
+              logsDir: logRoot,
+              filename,
             },
           },
         ],
       });
 
-      const logFilePath = path.join(
-        runDirectory,
-        `acdb-convert-log-${timestamp}.log`,
-      );
-      const traceLogger = new PinoLogService(
+      const logFilePath = path.join(logRoot, filename);
+      const logger = new PinoLogService(
         pinoLogger,
         cliProducerIdentity,
         cliLogContext,
       );
-      const logger = new CliLogger(traceLogger);
       logger.logInfo({
-        eventName: 'cli_started',
+        eventName: 'cli.lifecycle.started',
         component: 'acdb-convert',
         tag: 'cli-lifecycle',
-        description: 'ACDB Converter CLI started',
+        description: `ACDB Converter CLI started (log level: ${logLevel})`,
         timestamp: startedAt,
       });
 
       const result: CliLogging = {
         logger,
-        traceLogger,
         logFilePath,
         flush: () =>
           traceDebugFunction(

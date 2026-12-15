@@ -19,9 +19,28 @@ package; `--json2arc` always writes AWSP and works without the codec. The old
 `--json` and `--arc-format` flags are no longer accepted. `--help json`
 documents both reverse-conversion selectors.
 
-The CLI uses the same per-user ARC database location as the API. It creates a
-new timestamped log for every invocation under that location and writes logs
-to the console and file only.
+The CLI uses the same per-user ARC application-data location as the API. It
+writes logs to the console and file only. Both destinations use this format;
+the file is written directly to
+`logs/acdb-convert/acdb-convert-log-<mmddyy-HHmmss>.log`:
+
+    <time> :: <level> :: <tag> :: <component> :: <eventName> :: <description>
+    \t<error.message>
+    \t<error.stack>
+
+`<time>` uses local time in `dd-MM-yyyy HH:mm:ss.SSS` format. The error
+message and stack lines are included only when the record has an error.
+
+The log level is read from `acdb-convert.config.json` beside `database.db`; if
+the file is absent, the level defaults to `info`. For example:
+
+    {
+      "logLevel": "debug"
+    }
+
+Supported values are `trace`, `debug`, `info`, `warn`, `error`, `fatal`, and
+`silent`. On Windows, the configuration file is at
+`%LOCALAPPDATA%\audioreach-creator\acdb-convert.config.json`.
 
 ## Build
 

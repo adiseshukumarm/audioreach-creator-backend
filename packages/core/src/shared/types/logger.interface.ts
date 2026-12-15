@@ -100,36 +100,31 @@ export function traceDebugFunction<T>(
   loggerOverride?: Logger,
 ): T {
   const logger = loggerOverride ?? functionTraceLogger;
-  const log = (phase: 'entry' | 'exit', value: unknown): void => {
+  const eventNames = {
+    started: 'function.trace.started',
+    completed: 'function.trace.completed',
+    failed: 'function.trace.failed',
+  } as const;
+  const log = (
+    outcome: keyof typeof eventNames,
+    value: unknown,
+  ): void => {
     if (!logger) return;
-    const event: LogData & {action: string} = {
-      eventName: `function_trace_${phase}`,
-      action: `function_${phase}`,
-      component: 'FunctionTrace',
-      tag: 'debug-tracing',
-      timestamp: new Date(),
-      description: `${functionName} ${phase}: ${formatTraceValue(value)}`,
-    };
-    logger.logDebug(event);
-  };
-
-  log('entry', parameters);
-  const logExit = (result: unknown): void => log('exit', {result});
-  const logFailure = (error: unknown): void => {
-    if (logger) {
-      const failureEvent: LogData & {action: string} = {
-        eventName: 'function_trace_failed',
-        action: 'function_error',
+    try {
+      logger.logDebug({
+        eventName: eventNames[outcome],
         component: 'FunctionTrace',
         tag: 'debug-tracing',
-        timestamp: new Date(),
-        description: `${functionName} exited with an error.`,
-        error: error instanceof Error ? error : new Error(String(error)),
-      };
-      logger.logError(failureEvent);
+        description: `${functionName} ${outcome}: ${formatTraceValue(value)}`,
+      });
+    } catch {
+      // Tracing is diagnostic only and must not alter the wrapped operation.
     }
-    logExit({error: error instanceof Error ? error.message : String(error)});
   };
+
+  log('started', parameters);
+  const logFailure = (error: unknown): void =>
+    log('failed', {error: error instanceof Error ? error.message : String(error)});
 
   try {
     const result = operation();
@@ -141,7 +136,7 @@ export function traceDebugFunction<T>(
     ) {
       return Promise.resolve(result).then(
         value => {
-          logExit(value);
+          log('completed', {result: value});
           return value;
         },
         error => {
@@ -150,7 +145,7 @@ export function traceDebugFunction<T>(
         },
       ) as T;
     }
-    logExit(result);
+    log('completed', {result});
     return result;
   } catch (error) {
     logFailure(error);

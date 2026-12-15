@@ -5,6 +5,7 @@
  */
 
 import {spawnSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 import {
   access,
   chmod,
@@ -19,13 +20,23 @@ import {
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {traceDebugFunction, withFunctionTraceLogger} from '@arc/core';
-import {ConsoleTransport, LoggerFactory, PinoLogService} from '@arc/logger';
+import {
+  AsyncLocalStorageLogContextProvider,
+  ConsoleTransport,
+  LoggerFactory,
+  PinoLogService,
+} from '@arc/logger';
 
-const debugLogger = new PinoLogService(
+const packagingLogger = new PinoLogService(
   new LoggerFactory().createLogger({
-    level: 'trace',
-    transports: [{transport: new ConsoleTransport(), level: 'debug'}],
+    level: 'info',
+    transports: [{transport: new ConsoleTransport(), level: 'info'}],
   }),
+  {
+    serviceName: 'acdb-convert',
+    serviceInstanceId: randomUUID(),
+  },
+  new AsyncLocalStorageLogContextProvider(),
 );
 
 const packageRoot = path.dirname(fileURLToPath(import.meta.url));
@@ -194,6 +205,7 @@ async function packageFolderMain(args) {
         }
       }
       await rename(staging, output);
+      return output;
     } catch (error) {
       await rm(staging, {recursive: true, force: true});
       throw error;
@@ -201,10 +213,29 @@ async function packageFolderMain(args) {
   });
 }
 
-await withFunctionTraceLogger(debugLogger, () =>
-  traceDebugFunction(
-    'packageFolderMainInvocation',
-    {args: process.argv.slice(2)},
-    () => packageFolderMain(process.argv.slice(2)),
-  ),
-);
+await withFunctionTraceLogger(packagingLogger, async () => {
+  try {
+    const output = await traceDebugFunction(
+      'packageFolderMainInvocation',
+      {args: process.argv.slice(2)},
+      () => packageFolderMain(process.argv.slice(2)),
+    );
+    packagingLogger.logInfo({
+      eventName: 'distribution.folder.completed',
+      component: 'acdb-convert',
+      tag: 'distribution',
+      description: `Created distributable folder: ${output}`,
+    });
+  } catch (error) {
+    const normalizedError =
+      error instanceof Error ? error : new Error(String(error));
+    packagingLogger.logError({
+      eventName: 'distribution.folder.failed',
+      component: 'acdb-convert',
+      tag: 'distribution',
+      description: normalizedError.message,
+      error: normalizedError,
+    });
+    process.exitCode = 1;
+  }
+});
