@@ -28,30 +28,31 @@ A quick way to think about it: **`graphData/`** is the wiring diagram plus gener
 
 ## Output modes
 
-The converter emits **production format by default**. Pass `--debug` to retain
-the ID-rich debug format and include `moduleInstanceId` in real module-instance
-calibration files. Debug mode also emits the generated configuration aggregate;
-production omits it.
+The converter emits **production format by default**. Pass `--retain-ids` to
+emit the ID-rich output mode and include `moduleInstanceId` in real
+module-instance calibration files. This mode also emits the generated
+configuration aggregate; production omits it.
 
 When no output directory is supplied, production writes beside the input
-parent as `<input-parent>_json`; debug writes to `<input-parent>_json_debug`.
+parent as `<input-parent>_json`; retain-IDs mode writes to
+`<input-parent>_json_retain_ids`.
 An explicitly supplied output directory is unchanged in either mode.
 
-| Shape | Production (default) | Debug (`--debug`) |
+| Shape | Production (default) | Retain IDs (`--retain-ids`) |
 |---|---|---|
 | Usecase `subgraphs` | Objects with `name` and relative `ref` | Objects with `name` and relative `ref` |
 | Subgraph | no `id`; module entries have no `moduleId` | Current `id` and module `moduleId` retained |
 | Generated configuration | not emitted | `autogen_config.json` with global properties, persistent parameter IDs, and HW-acceleration data |
 | Real calibration module | `name`, `calibration`, `tags` | Adds `moduleId`, `moduleInstanceId` |
-| Tag group | `tkvs` | Same shape; TKV payloads retain debug metadata |
+| Tag group | `tkvs` | Same shape; retain-IDs output includes encoded TKV metadata |
 | Inline VCPM configuration | `vcpmConfig` contains `calibration` and `tags`; no `moduleId` | Adds `moduleId` to the inline `vcpmConfig` object |
-| Driver calibration | `module`, `moduleId`, and `instances`; payloads use production values | Same shape; payloads retain debug metadata |
+| Driver calibration | `module`, `moduleId`, and `instances`; payloads use production values | Same shape; retain-IDs output includes encoded payload metadata |
 | Subsystem | no `id` | Current `id` retained |
 
 The top-level module-instance calibration field is `name` in both modes. Inline
 VCPM configuration has no redundant `name` or `moduleInstanceId` field.
 
-The field descriptions and examples below show the complete/debug shape when
+The field descriptions and examples below show the complete/retain-IDs shape when
 they include the identity fields listed in the table; production output applies
 the corresponding omissions while retaining the same readable names and tree
 layout.
@@ -69,7 +70,7 @@ they provide traceability but are not required for normal navigation.
   separators become `_`.
 - A missing readable name uses the documented entity-specific fallback.
 - A name collision is resolved within the relevant output folder.
-- Debug output retains the selected identity fields shown in the mode table;
+- Retain-IDs output retains the selected identity fields shown in the mode table;
   production keeps the readable names and omits those selected fields.
 
 The same resolved name is reused wherever an entity is referenced. For
@@ -176,7 +177,7 @@ it is not duplicated in the container JSON body.
 
 A subsystem's readable name is sanitized and used as both its filename stem
 and its `name` field. Nested subsystem children reuse the target subsystem's
-resolved name. The subsystem ID is debug-only and does not affect naming.
+resolved name. The subsystem ID is retain-IDs-only and does not affect naming.
 
 Port and link collections are not serialized. The derived internal link
 records include `ssPort`, but that field is not part of the output format.
@@ -206,7 +207,7 @@ flowchart TD
     GD --> IUL["interUsecaseLinks.json<br/>always emitted"]
     GD --> CTF["containers/*.json"]
     GD --> SSF["subsystems/*.json"]
-    GD --> CFG["configuration/autogen_config.json<br/>(debug only)"]
+    GD --> CFG["configuration/autogen_config.json<br/>(retain-IDs only)"]
     UC -.->|"subgraphs[].ref points to"| SGF
     UC -.->|"subgraphPairs[].ref points to"| SPF
     SSF -.->|"children[] of type SUBGRAPH point into"| SGF
@@ -295,14 +296,14 @@ modules, connections, properties — is written exactly once, under
 | Field | Meaning |
 |---|---|
 | `modules[]` | Module instances in this subgraph. `name` is the per-subgraph, per-module-type readable name (`<ModuleName>_<N>` unless aliased); `ref`, when present, points to the corresponding `SPFCalibration/<subgraph>/<module>.json` relative to this subgraph file; `moduleId` (`MId`) is the hex module-**type** ID — look this up in `workspace/definitions.json` to see what the module actually does. Optional `inPortCount` and `outPortCount` report the module's maximum input and output port counts. |
-| `modules[].heapId` | string, optional | Preserved module heap metadata. It appears in both production and debug output when present and is omitted when absent. |
+| `modules[].heapId` | string, optional | Preserved module heap metadata. It appears in both production and retain-IDs output when present and is omitted when absent. |
 | `dataLinks` / `ControlLinks` | Wiring associated with this subgraph. Local endpoints use `module`+`port`; an endpoint owned by another subgraph also includes `subgraph`. |
 | `driverProperties` / `spfProperties` | Subgraph-level configuration, keyed by property name, values already decoded into plain JSON. |
-| `vcpmConfig` | Optional inline VCPM object. Debug contains `moduleId`, `calibration`, and `tags`; production contains `calibration` and `tags`. |
+| `vcpmConfig` | Optional inline VCPM object. Retain-IDs contains `moduleId`, `calibration`, and `tags`; production contains `calibration` and `tags`. |
 
-The `moduleId` column applies only to debug output; production keeps the
+The `moduleId` column applies only to retain-IDs output; production keeps the
 readable module name and omits the module-type ID. Inline VCPM configuration
-uses the same payload projection as calibration files: debug can retain encoded
+uses the same payload projection as calibration files: retain-IDs can retain encoded
 value metadata, while production keeps the value.
 
 ### 4.3 Endpoint naming rule — local vs. foreign
@@ -378,7 +379,7 @@ Pair descriptors are unique per usecase and retain first-seen order. Pair and
 aggregate link occurrences retain usecase order followed by source order;
 usecase membership is used for routing but is not serialized in either file.
 Same-subgraph connections remain only in the owning subgraph JSON. Production
-and debug use the same paths and connection structure; control-link payloads
+and retain-IDs use the same paths and connection structure; control-link payloads
 follow the normal mode projection.
 
 ### 4.5 Containers
@@ -423,7 +424,7 @@ trees; there's no separate ID field pointing back.
 
 ### 5.1 A module-instance calibration file
 
-Debug JSON example:
+Retain-IDs JSON example:
 
 ```json
 // SPFCalibration/0xB0000002_Speaker/Data_Logging_1.json
@@ -489,7 +490,7 @@ verbatim, and is not decoded or collapsed in production mode.
 
 If CalView data exists for a module instance that has no CKV or TKV
 calibration, the converter still creates the normal module-instance file. A
-UI-only file contains `name`, debug identity fields when applicable, and
+UI-only file contains `name`, retain-IDs identity fields when applicable, and
 `calViewUIData`; empty `calibration` and `tags` sections are omitted.
 
 ```mermaid
@@ -531,12 +532,12 @@ parameters to the same object. A single CKV record may itself contain multiple
 parameters, and all of them are retained in source order. A repeated parameter
 name within one CKV is an error. Resolved parameter values are inlined and no
 `payloadId` is emitted.
-The debug object includes `moduleId`; production omits it. When VCPM
+The retain-IDs object includes `moduleId`; production omits it. When VCPM
 configuration is absent, `vcpmConfig` is omitted.
 
 A payload value can appear as:
 - a bare scalar in both modes: `"gain": "0dB"`
-- a debug encoded-value object: `{ "value": "0dB", "hex": "0x2000", "valueName": "ZERO_DB" }`
+- a retain-IDs encoded-value object: `{ "value": "0dB", "hex": "0x2000", "valueName": "ZERO_DB" }`
 - a production encoded value: `"gain": "0dB"` (the `hex` and `valueName` are omitted)
 - an array (for `CONFIG_ELEMENT_ARRAY`): `["0x080010C2"]`
 - a nested object (for `CONFIG_STRUCT`), or an array of nested objects (for
@@ -555,8 +556,8 @@ driver module isn't tied to one subgraph the way calibration data is.
 ### 5.4 Hardware-acceleration metadata
 
 Hardware-acceleration metadata is included under `hwAccelInfo` in the
-debug-only `graphData/configuration/autogen_config.json`. The emitted hierarchy
-contains the following readable names and debug identity fields:
+retain-IDs-only `graphData/configuration/autogen_config.json`. The emitted hierarchy
+contains the following readable names and retain-IDs identity fields:
 
 ```json
 {
@@ -595,12 +596,12 @@ The ACDB header is emitted at the output root as `acdb_header.json`:
 - `acdb_header.json` contains `ACDBHeaderInfo` grouped under `headerInfo`,
   including its `ACDBVersion` and `CodecInfo` children. It does not contain
   `persistParamIds`.
-- In debug mode only, `graphData/configuration/autogen_config.json` contains `globalProperties`,
+- In retain-IDs mode only, `graphData/configuration/autogen_config.json` contains `globalProperties`,
   `persistParamIds`, and the normalized `hwAccelInfo` hierarchy described above.
 - Production emits neither `autogen_config.json` nor the former standalone
   `global_properties.json` and `HWAccelInfo.json` files.
 
-The ACDB header and debug configuration are separate from the three preserved
+The ACDB header and retain-IDs configuration are separate from the three preserved
 AWSP workspace JSON documents under `workspace/`.
 
 ---
@@ -645,12 +646,12 @@ The workspace JSON documents preserve the corresponding AWSP archive entries and
 - **Optional support metadata** — not emitted.
 - **Legacy switch metadata** — not emitted.
 - **Standalone custom-module files** are not produced; workspace definitions remain in the AWSP JSON document.
-- **Simplified-payload metadata** — `dataType` is omitted; debug-only encoded
+- **Simplified-payload metadata** — `dataType` is omitted; retain-IDs-only encoded
   objects retain `value`, optional `hex`, and optional `valueName`, while
   production collapses them to the scalar `value`.
 - **Mutable and selected identity fields** — module-instance `IId`, production
   module IDs, production subgraph/subsystem IDs, and production
-  hardware-acceleration IDs are omitted by design. Debug output retains the
+  hardware-acceleration IDs are omitted by design. Retain-IDs output retains the
   documented traceability fields.
 - **Tag grouping IDs** — used to associate TKV data, then omitted from the
   merged `tags` object.

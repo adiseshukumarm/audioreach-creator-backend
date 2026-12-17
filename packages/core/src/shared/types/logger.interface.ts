@@ -35,6 +35,8 @@ export interface LogData {
 }
 
 export interface Logger {
+  /** Returns whether DEBUG records will be emitted, when the logger can tell. */
+  isDebugEnabled?(): boolean;
   logVerbose(data: LogData): void;
   logDebug(data: LogData): void;
   logInfo(data: LogData): void;
@@ -100,16 +102,18 @@ export function traceDebugFunction<T>(
   loggerOverride?: Logger,
 ): T {
   const logger = loggerOverride ?? functionTraceLogger;
+  if (!logger) return operation();
+  try {
+    if (logger.isDebugEnabled?.() === false) return operation();
+  } catch {
+    // Tracing remains available if checking the logger threshold fails.
+  }
   const eventNames = {
     started: 'function.trace.started',
     completed: 'function.trace.completed',
     failed: 'function.trace.failed',
   } as const;
-  const log = (
-    outcome: keyof typeof eventNames,
-    value: unknown,
-  ): void => {
-    if (!logger) return;
+  const log = (outcome: keyof typeof eventNames, value: unknown): void => {
     try {
       logger.logDebug({
         eventName: eventNames[outcome],
@@ -124,7 +128,9 @@ export function traceDebugFunction<T>(
 
   log('started', parameters);
   const logFailure = (error: unknown): void =>
-    log('failed', {error: error instanceof Error ? error.message : String(error)});
+    log('failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
 
   try {
     const result = operation();

@@ -66,6 +66,8 @@ export interface ModuleDownloadModel {
   instanceNaturalId: number;
   /** Module definition natural ID */
   moduleNaturalId: number;
+  /** Processor natural ID owning the module definition */
+  processorNaturalId?: number;
   /** Container natural ID */
   containerNaturalId: number;
   /** Maximum input ports */

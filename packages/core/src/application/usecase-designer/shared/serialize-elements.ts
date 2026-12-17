@@ -49,10 +49,16 @@ type DefaultDataSerializeResult =
   | {ok: true; value: Uint8Array; warnings: string[]}
   | {ok: false; error: string};
 
+type SerializeParameterDataOptions = {
+  /** Writes encoded scalar bits directly instead of re-encoding semantic values. */
+  preserveEncodedHex?: boolean;
+};
+
 export function serializeParameterData(
   definition: {elementsStructure: string},
   inputElements: ElementData[],
   logger?: Logger,
+  options: SerializeParameterDataOptions = {},
 ): SerializeResult {
   let schema: DefinitionElement[];
   try {
@@ -70,6 +76,7 @@ export function serializeParameterData(
     writer,
     parsedSoFar,
     logger,
+    options,
   );
   if (!result.ok) return result;
 
@@ -83,6 +90,7 @@ function serializeElements(
   writer: BinaryDataWriter,
   parsedSoFar: Map<string, number>,
   logger?: Logger,
+  options: SerializeParameterDataOptions = {},
 ): SerializeResult {
   if (schema.length !== inputs.length) {
     return {
@@ -97,6 +105,7 @@ function serializeElements(
       writer,
       parsedSoFar,
       logger,
+      options,
     );
     if (!r.ok) return r;
   }
@@ -109,6 +118,7 @@ function serializeElement(
   writer: BinaryDataWriter,
   parsedSoFar: Map<string, number>,
   logger?: Logger,
+  options: SerializeParameterDataOptions = {},
 ): SerializeResult {
   if (def.alignment) writer.align(def.alignment);
 
@@ -119,6 +129,7 @@ function serializeElement(
         input as ConfigElementData,
         writer,
         parsedSoFar,
+        options,
       );
     case PARAMETER_ELEMENT_TYPE.Struct:
       return serializeStruct(
@@ -127,6 +138,7 @@ function serializeElement(
         writer,
         parsedSoFar,
         logger,
+        options,
       );
     case PARAMETER_ELEMENT_TYPE.ElementArray:
       return serializeArray(
@@ -135,6 +147,7 @@ function serializeElement(
         writer,
         parsedSoFar,
         logger,
+        options,
       );
     case PARAMETER_ELEMENT_TYPE.StructArray:
       return serializeStructArray(
@@ -143,6 +156,7 @@ function serializeElement(
         writer,
         parsedSoFar,
         logger,
+        options,
       );
     default:
       return {
@@ -203,11 +217,80 @@ function serializeRawData(
   return {ok: true, value: new Uint8Array(0)};
 }
 
+function serializeEncodedHex(
+  dataType: string,
+  encodedHex: string,
+  writer: BinaryDataWriter,
+): SerializeResult {
+  const match = /^0x([\da-f]*)$/i.exec(encodedHex);
+  if (!match) {
+    return {
+      ok: false,
+      error: `Invalid encoded hexadecimal value "${encodedHex}"`,
+    };
+  }
+
+  const body = match[1]!;
+  if (dataType === DATA_TYPE.RawData) {
+    if (body.length % 2 !== 0) {
+      return {
+        ok: false,
+        error: `RawData hex value must contain whole bytes: "${encodedHex}"`,
+      };
+    }
+    const bytes = new Uint8Array(body.length / 2);
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = Number.parseInt(body.slice(index * 2, index * 2 + 2), 16);
+    }
+    writer.writeRawData(bytes);
+    return {ok: true, value: new Uint8Array(0)};
+  }
+
+  const byteWidth =
+    dataType === DATA_TYPE.UInt8 || dataType === DATA_TYPE.Int8
+      ? 1
+      : dataType === DATA_TYPE.UInt16 || dataType === DATA_TYPE.Int16
+        ? 2
+        : dataType === DATA_TYPE.UInt32 ||
+            dataType === DATA_TYPE.Int32 ||
+            dataType === DATA_TYPE.Float
+          ? 4
+          : dataType === DATA_TYPE.UInt64 ||
+              dataType === DATA_TYPE.Int64 ||
+              dataType === DATA_TYPE.Double
+            ? 8
+            : undefined;
+  if (byteWidth === undefined) {
+    return {
+      ok: false,
+      error: `Unsupported dataType for encoded hexadecimal value: ${dataType}`,
+    };
+  }
+  if (body.length !== byteWidth * 2) {
+    return {
+      ok: false,
+      error: `Encoded value width mismatch for ${dataType}: expected ${byteWidth} byte(s), got ${body.length / 2}`,
+    };
+  }
+
+  const bytes = new Uint8Array(byteWidth);
+  for (let index = 0; index < byteWidth; index += 1) {
+    const sourceIndex = (byteWidth - index - 1) * 2;
+    bytes[index] = Number.parseInt(
+      body.slice(sourceIndex, sourceIndex + 2),
+      16,
+    );
+  }
+  writer.writeRawData(bytes);
+  return {ok: true, value: new Uint8Array(0)};
+}
+
 function serializeConfigElement(
   def: ConfigElement,
   input: ConfigElementData,
   writer: BinaryDataWriter,
   parsedSoFar: Map<string, number>,
+  options: SerializeParameterDataOptions,
 ): SerializeResult {
   if (input.type !== PARAMETER_ELEMENT_TYPE.ConfigElement) {
     return {
@@ -217,6 +300,21 @@ function serializeConfigElement(
   }
 
   const dataType = def.dataType;
+
+  if (options.preserveEncodedHex && input.encodedHex !== undefined) {
+    const encodedResult = serializeEncodedHex(
+      dataType,
+      input.encodedHex,
+      writer,
+    );
+    if (!encodedResult.ok) return encodedResult;
+    if (def.name && dataType !== DATA_TYPE.RawData) {
+      const semanticValue = Number(input.value);
+      if (Number.isFinite(semanticValue))
+        parsedSoFar.set(def.name, semanticValue);
+    }
+    return encodedResult;
+  }
 
   if (dataType === DATA_TYPE.Int64 || dataType === DATA_TYPE.UInt64) {
     return serializeBigIntValue(dataType, def, input, writer);
@@ -318,6 +416,7 @@ function serializeStruct(
   writer: BinaryDataWriter,
   parsedSoFar: Map<string, number>,
   logger?: Logger,
+  options: SerializeParameterDataOptions = {},
 ): SerializeResult {
   if (input.type !== PARAMETER_ELEMENT_TYPE.Struct) {
     return {
@@ -331,6 +430,7 @@ function serializeStruct(
     writer,
     parsedSoFar,
     logger,
+    options,
   );
   if (!r.ok) return r;
   writer.align(4);
@@ -343,6 +443,7 @@ function serializeArray(
   writer: BinaryDataWriter,
   parsedSoFar: Map<string, number>,
   logger?: Logger,
+  options: SerializeParameterDataOptions = {},
 ): SerializeResult {
   const inputType = (input as unknown as {type: string}).type;
   if (
@@ -377,7 +478,14 @@ function serializeArray(
   }
 
   for (const item of input.value) {
-    const r = serializeElement(def.template, item, writer, parsedSoFar, logger);
+    const r = serializeElement(
+      def.template,
+      item,
+      writer,
+      parsedSoFar,
+      logger,
+      options,
+    );
     if (!r.ok) return r;
   }
   return {ok: true, value: new Uint8Array(0)};
@@ -389,6 +497,7 @@ function serializeStructArray(
   writer: BinaryDataWriter,
   parsedSoFar: Map<string, number>,
   logger?: Logger,
+  options: SerializeParameterDataOptions = {},
 ): SerializeResult {
   const inputType = (input as unknown as {type: string}).type;
   if (
@@ -423,7 +532,14 @@ function serializeStructArray(
   }
 
   for (const item of input.value) {
-    const r = serializeElement(def.template, item, writer, parsedSoFar, logger);
+    const r = serializeElement(
+      def.template,
+      item,
+      writer,
+      parsedSoFar,
+      logger,
+      options,
+    );
     if (!r.ok) return r;
     writer.align(4);
   }
@@ -605,18 +721,20 @@ function resolveDefaultArrayLength(
   element: ElementArray | StructArray,
   parsedSoFar: Map<string, number>,
 ): number {
-  // Design: formula-driven arrays use the evaluated positive length and
-  // otherwise fall back to arrayLength (e.g. formula references a variable
-  // not yet parsed, yields NaN/negative, or no formula is present).
-  const formulaResult = element.arrayLenFormulaStr
-    ? evaluateFormula(element.arrayLenFormulaStr, parsedSoFar)
-    : undefined;
+  // Design: formula-driven arrays use the normalized formula result (same
+  // rule as serializeArray and the parser, so a zero/negative result such as
+  // num_channels = -1 yields an empty array and is never expanded to
+  // arrayLength). arrayLength is the fallback only when there is no formula
+  // or it cannot be evaluated (e.g. references a variable not yet parsed).
+  if (element.arrayLenFormulaStr) {
+    try {
+      return evaluateFormula(element.arrayLenFormulaStr, parsedSoFar);
+    } catch {
+      // fall through to static arrayLength
+    }
+  }
 
-  const length =
-    Number.isInteger(formulaResult) && (formulaResult as number) > 0
-      ? (formulaResult as number)
-      : (element.arrayLength ?? 0);
-
+  const length = element.arrayLength ?? 0;
   if (!Number.isInteger(length) || length < 0) {
     throw new Error(`Invalid default array length: ${length}`);
   }

@@ -4,9 +4,10 @@
  */
 
 import {traceDebugFunction} from '@arc/core';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {performance} from 'node:perf_hooks';
 import type {DownloadEntities, Logger} from '@arc/core';
 import {
   AcdbFileSerializer,
@@ -22,7 +23,7 @@ import type {CliOptions} from './arguments.js';
 import type {QwspProviderStatus} from './qwsp-provider.js';
 import {readWorkspaceInput} from './workspace-documents.js';
 import {
-  assertForwardOutputDoesNotExist,
+  assertForwardOutputAvailable,
   assertReverseOutputsAvailable,
   requireFile,
   resolveAcdbPath,
@@ -32,6 +33,7 @@ import {
 import {publishBinaryPair, publishTreeDirectory} from './output-publisher.js';
 import {createCliRuntime} from './runtime.js';
 import {JsonTreeReader} from './json-tree-reader.js';
+import {cleanupConversion} from './cleanup.js';
 
 type CliRuntime = Awaited<ReturnType<typeof createCliRuntime>>;
 
@@ -129,109 +131,15 @@ async function uploadBinaryPair(
   );
 }
 
-async function cleanupConversion(
-  temporaryDirectory: string,
-  runtime: CliRuntime | undefined,
-  projectId: number | undefined,
-  logger: Logger,
-  conversionError: unknown,
-): Promise<void> {
-  return traceDebugFunction(
-    'cleanupConversion',
-    {
-      temporaryDirectory: temporaryDirectory,
-      runtime: runtime,
-      projectId: projectId,
-      logger: logger,
-      conversionError: conversionError,
-    },
-    async () => {
-      const cleanupErrors: Array<{label: string; error: unknown}> = [];
-      const attempt = async (label: string, action: () => Promise<void>) => {
-        return traceDebugFunction(
-          'attempt',
-          {label: label, action: action},
-          async () => {
-            try {
-              await action();
-            } catch (error) {
-              cleanupErrors.push({label, error});
-              const normalizedError =
-                error instanceof Error ? error : new Error(String(error));
-              logger.logWarn({
-                eventName: 'conversion.cleanup.failed',
-                component: 'acdb-convert',
-                tag: 'conversion',
-                description: `${label}: ${normalizedError.message}`,
-                error: normalizedError,
-              });
-            }
-          },
-        );
-      };
-
-      if (runtime && projectId !== undefined) {
-        await attempt('Temporary project deletion', () => {
-          return traceDebugFunction('callback@120:49', {}, () =>
-            runtime.deleteProject(projectId),
-          );
-        });
-      }
-      if (runtime)
-        await attempt('Runtime shutdown', () => {
-          return traceDebugFunction('callback@124:50', {}, () =>
-            runtime.close(),
-          );
-        });
-      await attempt('Temporary file cleanup', () => {
-        return traceDebugFunction('callback@125:43', {}, () =>
-          rm(temporaryDirectory, {recursive: true, force: true}),
-        );
-      });
-
-      if (cleanupErrors.length > 0) {
-        const messages = cleanupErrors
-          .map(item => {
-            return traceDebugFunction(
-              'callback@132:9',
-              {item: item},
-              () =>
-                `${item.label}: ${item.error instanceof Error ? item.error.message : String(item.error)}`,
-            );
-          })
-          .join('; ');
-        const conversionMessage =
-          conversionError instanceof Error
-            ? ` Original conversion error: ${conversionError.message}.`
-            : '';
-        throw new Error(
-          `Conversion cleanup failed: ${messages}.${conversionMessage}`,
-          {
-            cause: new AggregateError([
-              ...(conversionError === undefined ? [] : [conversionError]),
-              ...cleanupErrors.map(item => {
-                return traceDebugFunction(
-                  'callback@145:32',
-                  {item: item},
-                  () => item.error,
-                );
-              }),
-            ]),
-          },
-        );
-      }
-    },
-  );
-}
-
 export async function convertForward(
   options: Extract<CliOptions, {operation: 'qwsp' | 'awsp'}>,
   provider: QwspProviderStatus,
   logger: Logger,
+  databaseFilePath: string,
 ): Promise<void> {
   return traceDebugFunction(
     'convertForward',
-    {options: options, provider: provider, logger: logger},
+    {options: options, provider: provider, logger: logger, databaseFilePath},
     async () => {
       const workspacePath = path.resolve(options.workspacePath);
       await requireFile(workspacePath, 'Workspace input');
@@ -253,7 +161,10 @@ export async function convertForward(
       const output = resolveOutputPaths(options, acdbPath);
       if (output.kind !== 'forward')
         throw new Error('Internal output path error.');
-      await assertForwardOutputDoesNotExist(output.directory);
+      await assertForwardOutputAvailable(output.directory, options.force, [
+        workspacePath,
+        acdbPath,
+      ]);
 
       const temporaryDirectory = await mkdtemp(
         path.join(tmpdir(), 'acdb-convert-forward-'),
@@ -264,7 +175,7 @@ export async function convertForward(
       let conversionError: unknown;
       try {
         await writeFile(awspPath, workspace.awspEnvelope);
-        runtime = await createCliRuntime(logger);
+        runtime = await createCliRuntime(logger, databaseFilePath);
         projectId = await uploadBinaryPair(
           runtime,
           acdbPath,
@@ -289,9 +200,9 @@ export async function convertForward(
           await runtime.queryServices.bulkReadQueryService.readAllEntitiesForFile(
             fileSystemId,
           );
-        const treeDocuments = new JsonTreeWriter().write(
+        const treeDocuments = new JsonTreeWriter(logger).write(
           entities,
-          options.debug,
+          options.retainIds,
         );
         const outputDocuments = new Map<string, string | Uint8Array>(
           treeDocuments,
@@ -308,7 +219,51 @@ export async function convertForward(
           'workspace/ui-metadata.json',
           workspace.documents.uiMetadata,
         );
-        await publishTreeDirectory(output.directory, outputDocuments);
+        const outputBytes = [...outputDocuments.values()].reduce(
+          (total, content) =>
+            total +
+            (typeof content === 'string'
+              ? Buffer.byteLength(content)
+              : content.byteLength),
+          0,
+        );
+        const publicationStartedAt = performance.now();
+        logger.logInfo({
+          eventName: 'conversion.output_publish.started',
+          component: 'acdb-convert',
+          tag: 'conversion',
+          description: `Publishing JSON tree: ${outputDocuments.size} files, ${outputBytes} bytes, destination ${path.resolve(output.directory)}.`,
+        });
+        try {
+          await publishTreeDirectory(output.directory, outputDocuments, {
+            force: options.force,
+            protectedInputPaths: [workspacePath, acdbPath],
+          });
+          logger.logInfo({
+            eventName: 'conversion.output_publish.completed',
+            component: 'acdb-convert',
+            tag: 'conversion',
+            description: `Published JSON tree: ${outputDocuments.size} files, ${outputBytes} bytes in ${Math.round(performance.now() - publicationStartedAt)}ms.`,
+          });
+        } catch (error) {
+          const normalizedError =
+            error instanceof Error ? error : new Error(String(error));
+          logger.logError({
+            eventName: 'conversion.output_publish.failed',
+            component: 'acdb-convert',
+            tag: 'conversion',
+            description: `JSON tree publication failed after ${Math.round(performance.now() - publicationStartedAt)}ms.`,
+            error: normalizedError,
+          });
+          throw error;
+        }
+
+        logger.logInfo({
+          eventName: 'conversion.forward.completed',
+          description: `Forward conversion completed. Output directory: ${path.resolve(output.directory)}`,
+          component: 'acdb-convert',
+          tag: 'conversion',
+        });
       } catch (error) {
         conversionError = error;
         throw error;
@@ -316,18 +271,12 @@ export async function convertForward(
         await cleanupConversion(
           temporaryDirectory,
           runtime,
-          projectId,
+          databaseFilePath,
+          options.debug,
           logger,
           conversionError,
         );
       }
-
-      logger.logInfo({
-        eventName: 'conversion.forward.completed',
-        description: `Forward conversion completed. Output directory: ${path.resolve(output.directory)}`,
-        component: 'acdb-convert',
-        tag: 'conversion',
-      });
     },
   );
 }
@@ -336,10 +285,11 @@ export async function convertReverse(
   options: Extract<CliOptions, {operation: 'json'}>,
   provider: QwspProviderStatus,
   logger: Logger,
+  databaseFilePath: string,
 ): Promise<void> {
   return traceDebugFunction(
     'convertReverse',
-    {options: options, provider: provider, logger: logger},
+    {options: options, provider: provider, logger: logger, databaseFilePath},
     async () => {
       if (options.workspaceFormat === 'qwsp' && !provider.codec) {
         throw new Error(
@@ -393,7 +343,7 @@ export async function convertReverse(
           writeFile(intermediateAwspPath, intermediateAwsp),
         ]);
 
-        runtime = await createCliRuntime(logger);
+        runtime = await createCliRuntime(logger, databaseFilePath);
         projectId = await uploadBinaryPair(
           runtime,
           intermediateAcdbPath,
@@ -436,12 +386,12 @@ export async function convertReverse(
         await cleanupConversion(
           temporaryDirectory,
           runtime,
-          projectId,
+          databaseFilePath,
+          options.debug,
           logger,
           conversionError,
         );
       }
-
       logger.logInfo({
         eventName: 'conversion.reverse.completed',
         description: `Reverse conversion completed. Output directory: ${path.resolve(output.directory)}`,

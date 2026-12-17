@@ -186,16 +186,19 @@ export class UsecaseBuilder {
     entry: UsecaseEntry,
     index: number,
   ): KeyVectorInput {
-    if (
-      !entry.keyValuePairList?.keyValueList ||
-      entry.keyValuePairList.keyValueList.length === 0
-    ) {
+    const keyValuePairs = entry.keyValuePairList?.keyValueList ?? [];
+    if (keyValuePairs.length === 0) {
+      if (entry.sgList.length > 0 || entry.sgPairList.length > 0) {
+        // Some ACDB usecase entries define graph membership without a GKV.
+        // Keep those memberships so inter-usecase links can resolve owners.
+        return {valueSystemIds: []};
+      }
       throw new Error(`No key-value pairs found in usecase entry ${index}`);
     }
 
     const valueSystemIds: number[] = [];
 
-    for (const keyValue of entry.keyValuePairList.keyValueList) {
+    for (const keyValue of keyValuePairs) {
       try {
         const valueSystemId = this.foreignKeyMapper?.getValueSystemId(
           asNaturalId(keyValue.keyId),
@@ -224,7 +227,7 @@ export class UsecaseBuilder {
 
     if (valueSystemIds.length === 0) {
       throw new Error(
-        `No valid value systemIds found for usecase entry ${index}. All ${entry.keyValuePairList.keyValueList.length} key-value pairs failed to map.`,
+        `No valid value systemIds found for usecase entry ${index}. All ${keyValuePairs.length} key-value pairs failed to map.`,
       );
     }
 

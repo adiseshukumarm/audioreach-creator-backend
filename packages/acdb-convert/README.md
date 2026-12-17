@@ -6,10 +6,10 @@ ACDB/workspace pair.
 
 ## Usage
 
-    acdb-convert --qwsp <file.qwsp> [--acdb <file.acdb>] [--output-dir <dir>] [--debug]
-    acdb-convert --awsp <file.awsp> [--acdb <file.acdb>] [--output-dir <dir>] [--debug]
-    acdb-convert --json2qact <tree-dir> [--output-dir <dir>] [--force]
-    acdb-convert --json2arc <tree-dir> [--output-dir <dir>] [--force]
+    acdb-convert --qwsp <file.qwsp> [--acdb <file.acdb>] [--output-dir <dir>] [--retain-ids] [--force] [--debug]
+    acdb-convert --awsp <file.awsp> [--acdb <file.acdb>] [--output-dir <dir>] [--retain-ids] [--force] [--debug]
+    acdb-convert --json2qact <tree-dir> [--output-dir <dir>] [--force] [--debug]
+    acdb-convert --json2arc <tree-dir> [--output-dir <dir>] [--force] [--debug]
     acdb-convert --help [qwsp|awsp|json]
 
 Forward conversion gets the ACDB path from the workspace header unless
@@ -17,12 +17,23 @@ Forward conversion gets the ACDB path from the workspace header unless
 `--json2qact` always writes QWSP and requires the optional `@arc/qwsp-codec`
 package; `--json2arc` always writes AWSP and works without the codec. The old
 `--json` and `--arc-format` flags are no longer accepted. `--help json`
-documents both reverse-conversion selectors.
+documents both reverse-conversion selectors. `--retain-ids` selects the
+ID-rich forward JSON output and the default `_json_retain_ids` suffix. `--debug`
+sets logging to DEBUG and retains the isolated database for either conversion
+direction; the two options can be combined on forward conversion.
 
-The CLI uses the same per-user ARC application-data location as the API. It
-writes logs to the console and file only. Both destinations use this format;
-the file is written directly to
-`logs/acdb-convert/acdb-convert-log-<mmddyy-HHmmss>.log`:
+`--force` recursively replaces the complete JSON output folder for forward
+conversion. It refuses to delete the source workspace or ACDB input and exits
+with an error if the output folder cannot be removed. For reverse conversion,
+`--force` replaces only `audio_cal.acdb` and the selected `workspacefile`.
+
+The CLI uses the same per-user ARC application-data root as the API, but each
+conversion uses its own SQLite database. The database and log are paired in
+`logs/acdb-convert`: they have the same basename with `.db` and `.log`
+extensions. If a timestamped name collides, both receive the same unique
+suffix. Without `--debug`, the database is deleted after runtime shutdown;
+with `--debug`, it remains with the conversion records. Logs go to the console
+and file using this format:
 
     <time> :: <level> :: <tag> :: <component> :: <eventName> :: <description>
     \t<error.message>
@@ -39,7 +50,7 @@ the file is absent, the level defaults to `info`. For example:
     }
 
 Supported values are `trace`, `debug`, `info`, `warn`, `error`, `fatal`, and
-`silent`. On Windows, the configuration file is at
+`silent`. `--debug` overrides the configured level with DEBUG. On Windows, the configuration file is at
 `%LOCALAPPDATA%\audioreach-creator\acdb-convert.config.json`.
 
 ## Build

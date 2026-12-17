@@ -1,8 +1,13 @@
 # ACDB Converter CLI: Design
 
 **Date:** 2026-12-11  
-**Status:** Approved; selector update implemented
+**Status:** Approved; force-output behavior implemented
 **Requirements:** [acdb-convert-requirements.md](../requirements/acdb-convert-requirements.md)
+
+The isolated CLI runtime database and CLI option semantics are specified in
+[temporary-runtime-database-design.md](./temporary-runtime-database-design.md).
+That design supersedes the earlier database-path, project-cleanup, and
+JSON-output selector details in this document.
 
 ## 1. Summary
 
@@ -39,11 +44,10 @@ The CLI constructs its runtime directly from existing components:
 - `LoggerFactory`, `PinoLogService`, `ConsoleTransport`, and `FileTransport`
   from `@arc/logger`, configured for CLI console and file output only.
 
-The main database uses the same `getDatabasePath('database.db')` location and
-migrations as the API. Its directory is
-`<user-home>/AppData/Local/audioreach-creator` on Windows,
-`~/Library/Application Support/audioreach-creator` on macOS, and
-`~/.local/share/audioreach-creator` on Linux. The database remains outside the
+The API continues to use `getDatabasePath('database.db')` and its existing
+migrations. Each CLI conversion instead passes an explicit per-invocation
+database path to the same provider. The database is paired with the CLI log in
+`logs/acdb-convert`; the shared API database remains untouched and outside the
 distributable. The CLI does not initialize or write to the API's SQLite
 logging database.
 
@@ -53,7 +57,7 @@ can replace the runtime with calls to the released ARC backend APIs.
 ### 2.2 JSON tree import and export
 
 The JSON contract remains the authoritative definition of paths, fields,
-ordering, names, and production/debug omissions. No database or file-format
+ordering, names, and production/retain-IDs omissions. No database or file-format
 logic is duplicated in the CLI.
 
 `@arc/core` owns the pure JSON-tree mapping services. The CLI owns directory
@@ -174,10 +178,10 @@ so the two files can move together.
 The CLI infers direction from exactly one input selector:
 
 ```text
-acdb-convert --qwsp <file.qwsp> [--acdb <file.acdb>] [--output-dir <dir>] [--debug]
-acdb-convert --awsp <file.awsp> [--acdb <file.acdb>] [--output-dir <dir>] [--debug]
-acdb-convert --json2qact <tree-dir> [--output-dir <dir>] [--force]
-acdb-convert --json2arc <tree-dir> [--output-dir <dir>] [--force]
+acdb-convert --qwsp <file.qwsp> [--acdb <file.acdb>] [--output-dir <dir>] [--retain-ids] [--debug]
+acdb-convert --awsp <file.awsp> [--acdb <file.acdb>] [--output-dir <dir>] [--retain-ids] [--debug]
+acdb-convert --json2qact <tree-dir> [--output-dir <dir>] [--force] [--debug]
+acdb-convert --json2arc <tree-dir> [--output-dir <dir>] [--force] [--debug]
 acdb-convert --help
 acdb-convert --help <qwsp|awsp|json>
 ```
@@ -194,8 +198,12 @@ interactive; otherwise it reports an error that recommends `--acdb`. Paths
 typed at the prompt are resolved relative to the current working directory.
 
 Unless help is requested, supplying more than one selector or none is an
-invocation error. `--debug` is valid only with `--qwsp` or `--awsp`; `--force`
-is valid only with `--json2qact` or `--json2arc`. The removed `--json` and
+invocation error. `--retain-ids` is valid only with `--qwsp` or `--awsp` and
+selects ID-rich JSON output. `--debug` is valid with either conversion
+direction, sets both log transports to DEBUG, and retains the runtime database.
+`--force` is valid with all four conversion selectors. For forward conversion,
+it replaces the complete JSON output directory; for reverse conversion, it
+replaces only the generated ACDB and workspace files. The removed `--json` and
 `--arc-format` options are rejected as unknown options.
 
 `--json2qact` always writes `.qwsp` and requires the compatible optional
@@ -211,28 +219,31 @@ Default output locations are:
 
 | Direction | Default |
 |---|---|
-| AWSP/QWSP to JSON | Beside the selected ACDB: `<acdb-stem>_json/` or `<acdb-stem>_json_debug/` |
-| JSON to binaries | Under `<output-root>/<tree-stem>/`: `audio_cal.acdb` and `workspacefile.qwsp` for `--json2qact` or `workspacefile.awsp` for `--json2arc`; a trailing `_json` or `_json_debug` is removed from the input tree directory name |
+| AWSP/QWSP to JSON | Beside the selected ACDB: `<acdb-stem>_json/` or `<acdb-stem>_json_retain_ids/` |
+| JSON to binaries | Under `<output-root>/<tree-stem>/`: `audio_cal.acdb` and `workspacefile.qwsp` for `--json2qact` or `workspacefile.awsp` for `--json2arc`; a trailing `_json` or `_json_retain_ids` is removed from the input tree directory name |
 
 For reverse conversion, `<output-root>` is the input tree's parent directory
 unless `--output-dir` is supplied; `--output-dir` is the base under which the
 `<tree-stem>` output folder is created. Forward `--output-dir` continues to
 name the JSON output directory itself. Forward conversion fails if that output
-directory already exists. Reverse conversion fails if either target file
-exists unless `--force` is supplied; `--force` replaces only those two files.
-The target folder itself may already exist; unrelated files in it are left
-untouched. If no `_json` or `_json_debug` suffix is present, the input tree's
-directory name is used as `<tree-stem>`, so the output files may be added to the
-input tree directory.
+directory already exists unless `--force` is supplied. Forward `--force`
+recursively removes the existing JSON output directory and publishes a fresh
+tree at the same path. It must refuse if removing that directory would delete
+the source workspace or ACDB file. Reverse conversion fails if either target
+file exists unless `--force` is supplied; reverse `--force` replaces only those
+two files. The target folder itself may already exist; unrelated files in it
+are left untouched. If no `_json` or `_json_retain_ids` suffix is present, the
+input tree's directory name is used as `<tree-stem>`, so the output files may
+be added to the input tree directory.
 
 ### 2.5 CLI logging
 
 The CLI uses the existing `@arc/logger` Pino factory and transports, without
 bootstrapping Nest or creating the SQLite logging data source. Its Pino logger
 uses the configured log level for both console and file output; the default is
-`info`. At the default level, Debug function traces are suppressed while info,
-warning, and error records remain available. Help and invalid invocations
-remain independent of any database.
+`info`. `--debug` forces the level to DEBUG. At the default level, DEBUG
+function traces are suppressed while info, warning, and error records remain
+available. Help and invalid invocations remain independent of any database.
 
 The log root is a `logs/acdb-convert` directory under the same per-user
 application-data directory as `database.db`. The CLI derives that directory
@@ -241,16 +252,19 @@ workspace installs and standalone distributions and remain outside the
 distributable and conversion output directories. The log file is placed
 directly in this directory.
 
-At process start, before parsing options or displaying help, the CLI captures
-local time and formats the required basename as
-`acdb-convert-log-<mmddyy-HHmmss>.log`, and writes it directly under the log
-root. For example, on Windows the path is
+At process start, before conversion or displaying help, the CLI captures local
+time and formats the initial basename as
+`acdb-convert-log-<mmddyy-HHmmss>.log`. It reserves the log path exclusively;
+if the log or paired database path already exists, it appends one shared
+unique suffix to both basenames. The paired database uses `.db` in place of
+`.log`. For example, on Windows the path is
 `%LOCALAPPDATA%\audioreach-creator\logs\acdb-convert\acdb-convert-log-121426-171456.log`.
 
 The optional `acdb-convert.config.json` file is stored beside `database.db`.
 Its `logLevel` property configures both the console and file thresholds. If the
 file or property is absent, the CLI uses `info`. Accepted values are `trace`,
-`debug`, `info`, `warn`, `error`, `fatal`, and `silent`.
+`debug`, `info`, `warn`, `error`, `fatal`, and `silent`. `--debug` overrides
+the configured level with DEBUG.
 
 Console and file records use the same format
 `<time> :: <level> :: <tag> :: <component> :: <eventName> :: <description>\n\t<error.message>\n\t<error.stack>`.
@@ -265,9 +279,10 @@ the timestamp captured when the CLI started. Event names use lowercase dotted
 `<domain>.<operation>.<outcome>` values. The CLI does not supply legacy
 `source` or `action` fields. Failures include an `Error` object so the Pino
 serializer records its message and stack. Forward and reverse conversion each
-log a direction-specific completion event after output publication and
-cleanup; the description includes the absolute output directory. The CLI also
-writes an overall success record after the conversion function returns.
+log a direction-specific completion event with the absolute output directory.
+Forward conversion logs output completion immediately after JSON publication,
+before database cleanup. The CLI writes an overall success record after the
+conversion function returns and cleanup succeeds.
 Invalid invocations and conversion failures produce an error record and useful
 console diagnostic.
 Before exit, the CLI flushes the Pino logger so buffered file records are
@@ -326,14 +341,18 @@ flowchart LR
    available.
 4. Execute `UploadFileCommand` with the ACDB and AWSP paths.
 5. If ingestion reports data-loss issues or a non-ready status, fail the
-   conversion and delete the temporary project.
+   conversion.
 6. Read the project's `DownloadEntities` through the existing bulk-read query
    service, map them with the core `JsonTreeWriter`, and copy the three raw
-   workspace entry byte sequences into the output tree. Publish the tree from a
-   staging directory after all documents are ready.
-7. In `finally`, delete the project, temporary AWSP directory/file, and staging
-   data, then close runtime resources. Log the result and flush the logger
-   before exiting.
+   workspace entry byte sequences into the output tree. Write all documents to
+   a staging directory. With forward `--force`, verify that deleting the
+   destination cannot delete either input, recursively remove the existing
+   output directory, and rename the staged tree to the same destination. A
+   destination that is not a directory, or a deletion failure, aborts
+   publication; deletion failures are reported and return a non-zero status.
+7. In `finally`, close runtime resources. Remove the paired database and its
+   SQLite sidecars unless `--debug` is set; always remove temporary AWSP and
+   staging data. Log cleanup results and flush the logger before exiting.
 
 ### 3.2 JSON to ACDB and workspace file
 
@@ -360,9 +379,9 @@ flowchart LR
    `--json2arc` selected AWSP, keep the AWSP bytes. Publish `audio_cal.acdb`
    and the selector's fixed workspace filename together; `--force` replaces
    only these two files.
-8. In `finally`, delete the temporary project and intermediate files, close
-   runtime resources, and flush the logger. Any cleanup failure makes the
-   command fail.
+8. In `finally`, close runtime resources. Remove the paired database and its
+   SQLite sidecars unless `--debug` is set; always remove intermediate files.
+   Any cleanup failure makes the command fail.
 
 ## 4. Errors, cleanup, and output integrity
 
@@ -376,14 +395,19 @@ flowchart LR
 - Invalid JSON trees are rejected before a temporary project is created.
 - Forward upload results containing data-loss issues are treated as failures;
   they are not silently emitted as JSON.
-- The CLI always attempts temporary-project deletion through the existing
-  project repository after a project is created.
+- The CLI never deletes temporary-project rows. Without `--debug`, it closes
+  the runtime and removes the isolated database file and SQLite sidecars. With
+  `--debug`, it closes the runtime and retains the database for investigation.
   Cleanup errors are reported and force a non-zero exit status, alongside any
   conversion error.
 - Output is written to a staging path in the destination's parent. A failed
-  conversion removes staging data. Reverse conversion stages both binary files
-  before publishing them under `<tree-stem>`; if replacement fails, the CLI
-  attempts to restore prior files when `--force` was used.
+  conversion removes staging data. Forward `--force` removes an existing JSON
+  output directory only after the replacement tree has been staged. A
+  destination deletion failure is reported and prevents publication; recursive
+  deletion may have partially removed the old tree before the filesystem
+  reports the failure. Reverse conversion stages both binary files before
+  publishing them under `<tree-stem>`; if replacement fails, the CLI attempts
+  to restore prior files when `--force` was used.
 - The application data source and worker pool are closed in the runtime
   shutdown path. CLI logging uses only console and file transports; it does
   not create a logging data source. The logger is flushed before exit.
@@ -400,7 +424,8 @@ for each supported target:
 Each bundle contains the CLI launcher, a Node.js runtime, production dependency
 closure, and target-specific native modules such as `sqlite3`. It runs without
 a repository checkout, pnpm installation, or separately installed Node.js.
-The per-user application database and CLI log files remain outside the bundle.
+The per-user application database, paired CLI runtime databases, and CLI log
+files remain outside the bundle.
 Full release bundles include `@arc/qwsp-codec`, making `--json2qact` available;
 `--json2arc` writes AWSP regardless of codec availability.
 

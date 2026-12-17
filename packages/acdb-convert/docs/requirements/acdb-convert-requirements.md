@@ -1,7 +1,7 @@
 # ACDB Converter CLI: Requirements
 
 **Date:** 2026-12-11  
-**Status:** Approved; selector update implemented
+**Status:** Approved; force replacement behavior frozen
 
 ## 1. Context
 
@@ -14,12 +14,16 @@ workspace files.
 
 ### 1.2 What this builds on
 
-- The adjacent normative JSON tree contract and production/debug modes in
+- The adjacent normative JSON tree contract and production/retain-IDs modes in
   [json-output-format-requirements.md](json-output-format-requirements.md).
 - The existing ACDB and AWSP parsers, entity builders, persistence workflows,
   and serializers in `@arc/core`, `@arc/persistence`, and `@arc/fs`.
-- The backend's configured application database. Each conversion uses a
-  temporary project through the existing database-backed workflow.
+- The existing database-backed upload, query, and download workflows. Each
+  conversion uses an isolated per-invocation SQLite database; it does not use
+  the API's shared application database.
+- The paired database location, lifecycle, and CLI flag behavior detailed in
+  [temporary-runtime-database-requirements.md](temporary-runtime-database-requirements.md)
+  and [temporary-runtime-database-design.md](../design/temporary-runtime-database-design.md).
 
 QWSP and AWSP share the `AWSP` binary envelope and ZIP contents. QWSP encrypts
 the ZIP payload; AWSP stores it without encryption. The converter must bridge
@@ -32,8 +36,9 @@ is an optional capability isolated from the base CLI.
 - The package is separate from `@arc/api` and is named `acdb-convert`.
 - JSON-to-binary conversion accepts any tree conforming to the documented JSON
   contract, including manually edited trees.
-- Database-backed conversion uses a temporary project. The project is deleted
-  after success and after handled failures.
+- Database-backed conversion uses a temporary project in an isolated
+  per-invocation database. The database is removed after runtime shutdown by
+  default; `--debug` retains it and its records for investigation.
 - Existing parsers, builders, persistence workflows, filesystem adapters, and
   serializers should be reused or enhanced to avoid duplicate format logic.
 - Forward conversion accepts both `.awsp` and `.qwsp`; QWSP transforms are an
@@ -62,7 +67,8 @@ is an optional capability isolated from the base CLI.
 | Reverse conversion | A JSON tree converted to an `.acdb` and either `.awsp` or encrypted `.qwsp` workspace file. |
 | AWSP representation | The existing workspace envelope and ZIP payload with `workspaceFileInfo.isEncrypted` false. |
 | CLI run log | A new timestamp-named log file created for one CLI process invocation. |
-| Temporary project | Project and related records created in the configured application database for one CLI invocation and deleted when that invocation completes or fails in a handled way. |
+| Temporary project | Project and related records created in an isolated database for one CLI invocation. The database is deleted after runtime shutdown by default and retained when `--debug` is used. |
+| Retain-IDs mode | The ID-rich JSON output mode selected by `--retain-ids`. |
 
 ## 3. Functional Requirements
 
@@ -87,15 +93,15 @@ an `.acdb` and the workspace format named by its selector.
 
 Forward conversion must produce the paths, fields, names, ordering, omissions,
 and serialization described by the JSON output contract. Production output is
-the default; debug output is opt-in and must follow the documented debug
-contract.
+the default; retain-IDs output is selected with `--retain-ids` and must follow
+the documented retain-IDs contract.
 
 #### FR-CLI-04: Conformant JSON input
 
-Reverse conversion must accept production and debug JSON trees conforming to
-the JSON output contract, including trees edited after creation. It must reject
-invalid trees with an error that identifies the invalid file or field when
-available.
+Reverse conversion must accept production and retain-IDs JSON trees conforming
+to the JSON output contract, including trees edited after creation. It must
+reject invalid trees with an error that identifies the invalid file or field
+when available.
 
 #### FR-CLI-10: IDs omitted from production JSON
 
@@ -152,23 +158,29 @@ encryption flag, but must not parse or rewrite the JSON archive entries.
 
 #### FR-DB-01: Use configured database workflow
 
-Each conversion must use the existing backend database configuration and
-database-backed file workflows. The CLI must not implement parallel ACDB,
-AWSP, or persistence logic where an existing core or infrastructure component
-can be reused or enhanced.
+Each conversion must use the existing database-backed file workflows,
+migrations, and persistence components. The CLI must not implement parallel
+ACDB, AWSP, or persistence logic where an existing core or infrastructure
+component can be reused or enhanced. CLI conversion data must use an isolated
+database path and must not use the API's shared application database.
 
 #### FR-DB-02: Temporary data cleanup
 
-Each conversion must create its working project as temporary data and remove
-that project and its associated records after successful output generation or
-after a handled conversion failure. Cleanup failure must be reported and must
-cause a non-zero exit status.
+Each conversion must create its working project in its isolated database and
+must close the runtime after successful output generation or a handled
+conversion failure. Without `--debug`, cleanup removes the database and its
+SQLite sidecars instead of deleting project rows. With `--debug`, cleanup
+retains the database and project records. Cleanup failures must be reported
+and cause a non-zero exit status.
 
-#### FR-DB-03: Shared per-user database location
+#### FR-DB-03: Per-invocation database paired with the log
 
-The CLI must use the same OS-specific per-user application database path as the
-API. It must not create a second database alongside the distributable or
-require a separate database-path setting.
+The CLI must create one isolated database for each conversion invocation in
+`logs/acdb-convert`, beside that invocation's log file. The database basename
+must match the log basename with `.db` in place of `.log`. If either candidate
+path collides, a shared unique suffix must be used for both files. The API
+continues to use its existing shared database path, which conversion must leave
+unchanged.
 
 ### 3.3 Errors and outputs
 
@@ -183,19 +195,24 @@ successful conversion must return a zero process exit status.
 
 Each conversion must allow the caller to choose its output destination with
 `--output-dir`. Without it, forward conversion must create
-`<acdb-stem>_json` or `<acdb-stem>_json_debug` beside the ACDB input. Reverse
+`<acdb-stem>_json` or `<acdb-stem>_json_retain_ids` beside the ACDB input. Reverse
 conversion must create a `<tree-stem>` output directory under the input tree's
 parent (or under `--output-dir` when supplied), then write
 `audio_cal.acdb` and `workspacefile.<workspace-format>` inside it, where
 `<workspace-format>` is `qwsp` for `--json2qact` and `awsp` for `--json2arc`.
-A trailing `_json` or `_json_debug` is removed from the input tree directory
+A trailing `_json` or `_json_retain_ids` is removed from the input tree directory
 name to derive `<tree-stem>`.
-Forward conversion must fail if its output directory already exists. Reverse
-conversion must fail if either target file exists unless `--force` is supplied;
-`--force` replaces only those two files. The target folder may already exist;
-unrelated files in it must remain untouched. If the input tree directory has no
-`_json` or `_json_debug` suffix, its name is used as `<tree-stem>`, so the
-outputs may be added to the input tree directory.
+Forward conversion must fail if its output directory already exists unless
+`--force` is supplied. With `--force`, the CLI must recursively delete the
+existing forward output directory and publish the new JSON tree at the same
+path. If deletion fails, the CLI must report the error and exit without
+publishing. It must refuse to delete an output directory if doing so would
+delete the source workspace or ACDB input. Reverse conversion must fail if
+either target file exists unless `--force` is supplied; `--force` replaces only
+those two files. The target folder may already exist; unrelated files in it
+must remain untouched. If the input tree directory has no `_json` or
+`_json_retain_ids` suffix, its name is used as `<tree-stem>`, so the outputs
+may be added to the input tree directory.
 
 #### FR-CLI-09: Deterministic JSON files
 
@@ -209,8 +226,13 @@ and are exempt from generated-file formatting rules.
 
 Unless help is requested, the CLI must reject invocations that supply more
 than one or none of `--qwsp`, `--awsp`, `--json2qact`, and `--json2arc`.
-`--debug` is valid only with either forward workspace option; `--force` is
-valid only with `--json2qact` or `--json2arc`. The removed `--json` and
+`--retain-ids` is valid only with either forward workspace option. `--debug`
+is valid with either conversion direction and enables DEBUG logging and
+database retention. `--force` is valid with any conversion selector. For
+forward conversion it replaces the complete JSON output directory, subject to
+the source-input protection in FR-CLI-08; for reverse conversion it replaces
+only the two generated output files.
+The removed `--json` and
 `--arc-format` options must be rejected as unknown options.
 
 #### FR-CLI-12: AWSP input conversion
@@ -270,7 +292,9 @@ logging contract in `docs/logging`: `eventName`, `description`, `component`,
 time), with producer identity added by the logger. The CLI must not add legacy
 `source` or `action` fields. Error records must also include the `Error`
 object. One configured log level must control both console and file output; the
-default is `info`. The CLI must not use the ARC SQLite logging transport.
+default is `info`. When `--debug` is present, it overrides the configured level
+and sets both transports to DEBUG. The CLI must not use the ARC SQLite logging
+transport.
 
 #### FR-CLI-17: Per-invocation log file
 
@@ -278,6 +302,9 @@ Every CLI process invocation must use a log file named
 `acdb-convert-log-<mmddyy-HHmmss>.log` directly under
 `logs/acdb-convert` in the same per-user application-data directory as
 `database.db`. The timestamp uses local time captured when the process starts.
+If this log path or its paired `.db` path already exists, the CLI must add the
+same unique suffix to the log and database basenames. The paired database file
+uses the log basename with `.db` in place of `.log`.
 Each file record must use the format
 `<time> :: <level> :: <tag> :: <component> :: <eventName> :: <description>\n\t<error.message>\n\t<error.stack>`;
 the final two lines are present only when the record has an error. Console and
@@ -291,7 +318,7 @@ The CLI must read the optional `acdb-convert.config.json` file beside
 `error`, `fatal`, or `silent` and applies to both console and file output. If
 the file or property is absent, the CLI must use `info`. Invalid JSON or an
 unsupported `logLevel` must produce a useful startup diagnostic and a non-zero
-exit status.
+exit status. The `--debug` option overrides this configured value with DEBUG.
 
 ### 3.4 Distributable folder integrity
 
@@ -326,9 +353,10 @@ it. The QWSP adapter must decrypt/encrypt the workspace payload and leave AWSP
 content parsing and serialization to the existing core workflow. The QWSP
 transformation is provided only through the optional QWSP module or library.
 
-**I2 — Temporary persistence:** Data written to the configured database for a
-conversion must be scoped to its temporary project and cleaned up after the
-invocation completes, including handled failures.
+**I2 — Temporary persistence:** Conversion data must be scoped to the isolated
+per-invocation database. The runtime is closed after conversion; the database
+and its records are removed by default or retained when `--debug` is supplied.
+The shared API database is unchanged.
 
 **I3 — Contract consistency:** JSON paths and content emitted by the CLI must
 remain conformant with the referenced JSON output contract.
@@ -354,9 +382,9 @@ x64 and arm64 using glibc. Each bundle must include its Node.js runtime,
 production dependency closure, launcher, and target-specific native modules.
 Build and smoke check each target on its matching native runner. The bundle
 must run without a repository checkout, pnpm installation, or separately
-installed Node.js. The CLI must use the same OS-specific per-user database
-location as the API; the database file remains outside the bundle and must be
-available when a conversion runs.
+installed Node.js. Each CLI invocation uses its paired database in the
+per-user `logs/acdb-convert` directory. The API's shared database remains
+outside the bundle and is not used or modified by conversion.
 
 **NFR-CLI-05:** No fixed packaging-time or artifact-size target is specified;
 the packager may use additional staging space to produce a portable bundle.
@@ -368,7 +396,8 @@ the packager may use additional staging space to produce a portable bundle.
   serialization.
 - Changes to the JSON tree's field meanings or layout beyond clarifying that
   contract-conformant trees are also accepted for reverse conversion.
-- Keeping the temporary conversion project available after a command exits.
+- Keeping the temporary conversion project available after a command exits
+  unless `--debug` is supplied.
 - Producing a single-file executable.
 - Changing supported targets, dependency versions, or the repository-wide pnpm
   layout.

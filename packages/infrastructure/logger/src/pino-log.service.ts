@@ -38,6 +38,10 @@ export class PinoLogService implements Logger {
     private readonly contextProvider: ActiveLogContextProvider,
   ) {}
 
+  isDebugEnabled(): boolean {
+    return this.pinoLogger.isLevelEnabled('debug');
+  }
+
   logVerbose(data: LogData): void {
     this.pinoLogger.trace(this.toRecord(data));
   }

@@ -4,7 +4,7 @@
  */
 
 import {traceDebugFunction} from '@arc/core';
-import {access, lstat, stat} from 'node:fs/promises';
+import {access, lstat, realpath, stat} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {createInterface} from 'node:readline/promises';
 import path from 'node:path';
@@ -156,7 +156,7 @@ export function resolveOutputPaths(
         if (!acdbPath)
           throw new Error('Internal error: ACDB input was not resolved.');
         const stem = path.basename(acdbPath).replace(/\.acdb$/i, '');
-        const suffix = options.debug ? '_json_debug' : '_json';
+        const suffix = options.retainIds ? '_json_retain_ids' : '_json';
         return {
           kind: 'forward',
           directory: options.outputDir
@@ -167,7 +167,8 @@ export function resolveOutputPaths(
 
       const treeDirectory = path.resolve(options.treeDir);
       const treeName = path.basename(treeDirectory);
-      const treeStem = treeName.replace(/_json(?:_debug)?$/i, '') || treeName;
+      const treeStem =
+        treeName.replace(/_json(?:_retain_ids)?$/i, '') || treeName;
       const outputBase = options.outputDir
         ? path.resolve(options.outputDir)
         : path.dirname(treeDirectory);
@@ -188,24 +189,76 @@ export function resolveOutputPaths(
   );
 }
 
-export async function assertForwardOutputDoesNotExist(
-  outputDirectory: string,
-): Promise<void> {
+function isPathWithinDirectory(
+  directoryPath: string,
+  candidatePath: string,
+): boolean {
   return traceDebugFunction(
-    'assertForwardOutputDoesNotExist',
-    {outputDirectory: outputDirectory},
+    'isPathWithinDirectory',
+    {directoryPath: directoryPath, candidatePath: candidatePath},
+    () => {
+      const relativePath = path.relative(directoryPath, candidatePath);
+      return (
+        relativePath === '' ||
+        (relativePath !== '..' &&
+          !relativePath.startsWith(`..${path.sep}`) &&
+          !path.isAbsolute(relativePath))
+      );
+    },
+  );
+}
+
+export async function assertForwardOutputAvailable(
+  outputDirectory: string,
+  force: boolean,
+  protectedInputPaths: readonly string[],
+): Promise<boolean> {
+  return traceDebugFunction(
+    'assertForwardOutputAvailable',
+    {
+      outputDirectory: outputDirectory,
+      force: force,
+      protectedInputPaths: protectedInputPaths,
+    },
     async () => {
+      const absoluteTarget = path.resolve(outputDirectory);
+      let outputStat: Awaited<ReturnType<typeof lstat>>;
       try {
-        await access(outputDirectory);
-        throw new Error(`Output directory already exists: ${outputDirectory}`);
+        outputStat = await lstat(absoluteTarget);
       } catch (error) {
         if (
-          error instanceof Error &&
-          error.message.startsWith('Output directory')
+          typeof error === 'object' &&
+          error !== null &&
+          'code' in error &&
+          error.code === 'ENOENT'
         ) {
-          throw error;
+          return false;
+        }
+        throw error;
+      }
+
+      if (!force) {
+        throw new Error(`Output directory already exists: ${absoluteTarget}`);
+      }
+      if (!outputStat.isDirectory()) {
+        throw new Error(`Output path is not a directory: ${absoluteTarget}`);
+      }
+
+      const realTarget = await realpath(absoluteTarget);
+      for (const inputPath of protectedInputPaths) {
+        const absoluteInput = path.resolve(inputPath);
+        const realInput = await realpath(absoluteInput);
+        if (
+          isPathWithinDirectory(absoluteTarget, absoluteInput) ||
+          isPathWithinDirectory(realTarget, realInput)
+        ) {
+          throw new Error(
+            `Cannot replace output directory '${absoluteTarget}' because it contains input file '${absoluteInput}'.`,
+          );
         }
       }
+
+      return true;
     },
   );
 }

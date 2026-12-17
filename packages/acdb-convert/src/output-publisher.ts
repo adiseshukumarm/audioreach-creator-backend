@@ -5,7 +5,6 @@
 
 import {traceDebugFunction} from '@arc/core';
 import {
-  access,
   lstat,
   mkdir,
   mkdtemp,
@@ -14,18 +13,48 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
+import {assertForwardOutputAvailable} from './paths.js';
 
 export type OutputDocument = string | Uint8Array;
 
-async function exists(filePath: string): Promise<boolean> {
-  return traceDebugFunction('exists', {filePath: filePath}, async () => {
-    try {
-      await access(filePath);
-      return true;
-    } catch {
-      return false;
+// Async filesystem operations already perform I/O outside the main event loop.
+// A bounded queue overlaps per-file I/O without creating an unbounded number
+// of open writes or copying JSON payloads through worker-thread messages.
+const TREE_PUBLISH_CONCURRENCY = 16;
+
+interface TreeWriteEntry {
+  readonly targetPath: string;
+  readonly content: OutputDocument;
+}
+
+async function runBounded<T>(
+  items: readonly T[],
+  concurrency: number,
+  action: (item: T) => Promise<void>,
+): Promise<void> {
+  let nextIndex = 0;
+  let failed = false;
+  let failure: unknown;
+
+  const worker = async (): Promise<void> => {
+    while (!failed) {
+      const item = items[nextIndex++];
+      if (item === undefined) return;
+      try {
+        await action(item);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          failure = error;
+        }
+        return;
+      }
     }
-  });
+  };
+
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({length: workerCount}, () => worker()));
+  if (failed) throw failure;
 }
 
 async function lstatIfPresent(filePath: string) {
@@ -53,15 +82,25 @@ async function lstatIfPresent(filePath: string) {
 export async function publishTreeDirectory(
   outputDirectory: string,
   documents: ReadonlyMap<string, OutputDocument>,
+  options: {
+    readonly force: boolean;
+    readonly protectedInputPaths: readonly string[];
+  },
 ): Promise<void> {
   return traceDebugFunction(
     'publishTreeDirectory',
-    {outputDirectory: outputDirectory, documents: documents},
+    {
+      outputDirectory: outputDirectory,
+      documents: documents,
+      options: options,
+    },
     async () => {
       const absoluteTarget = path.resolve(outputDirectory);
-      if (await exists(absoluteTarget)) {
-        throw new Error(`Output directory already exists: ${absoluteTarget}`);
-      }
+      await assertForwardOutputAvailable(
+        absoluteTarget,
+        options.force,
+        options.protectedInputPaths,
+      );
 
       const targetParent = path.dirname(absoluteTarget);
       await mkdir(targetParent, {recursive: true});
@@ -69,6 +108,8 @@ export async function publishTreeDirectory(
         path.join(targetParent, '.acdb-convert-tree-'),
       );
       try {
+        const writeEntries: TreeWriteEntry[] = [];
+        const outputDirectories = new Set<string>();
         for (const [relativePath, content] of documents) {
           const targetPath = path.resolve(stagingDirectory, relativePath);
           const relativeFromRoot = path.relative(stagingDirectory, targetPath);
@@ -79,16 +120,45 @@ export async function publishTreeDirectory(
           ) {
             throw new Error(`Output path escapes the tree: ${relativePath}`);
           }
-          await mkdir(path.dirname(targetPath), {recursive: true});
-          await writeFile(targetPath, content);
+          writeEntries.push({targetPath, content});
+          outputDirectories.add(path.dirname(targetPath));
         }
 
-        if (await exists(absoluteTarget)) {
-          throw new Error(`Output directory already exists: ${absoluteTarget}`);
+        await runBounded(
+          [...outputDirectories],
+          TREE_PUBLISH_CONCURRENCY,
+          async directory => {
+            await mkdir(directory, {recursive: true});
+          },
+        );
+        await runBounded(writeEntries, TREE_PUBLISH_CONCURRENCY, entry =>
+          writeFile(entry.targetPath, entry.content),
+        );
+
+        const outputExists = await assertForwardOutputAvailable(
+          absoluteTarget,
+          options.force,
+          options.protectedInputPaths,
+        );
+        if (outputExists) {
+          await rm(absoluteTarget, {recursive: true, force: true});
         }
         await rename(stagingDirectory, absoluteTarget);
       } catch (error) {
-        await rm(stagingDirectory, {recursive: true, force: true});
+        try {
+          await rm(stagingDirectory, {recursive: true, force: true});
+        } catch (cleanupError) {
+          const publicationMessage =
+            error instanceof Error ? error.message : String(error);
+          const cleanupMessage =
+            cleanupError instanceof Error
+              ? cleanupError.message
+              : String(cleanupError);
+          throw new AggregateError(
+            [error, cleanupError],
+            `Output publication failed: ${publicationMessage}. Staging cleanup also failed: ${cleanupMessage}.`,
+          );
+        }
         throw error;
       }
     },

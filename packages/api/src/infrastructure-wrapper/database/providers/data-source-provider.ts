@@ -4,12 +4,21 @@
  */
 
 import {getOrmBase} from '@arc/persistence';
+import {traceDebugFunction} from '@arc/core';
 import type {Logger} from '@arc/core';
-import {Injectable, Inject} from '@nestjs/common';
+import {Inject, Injectable, Optional} from '@nestjs/common';
 import type {OnModuleInit, OnModuleDestroy} from '@nestjs/common';
 import {getDatabasePath} from '../database-path.js';
 import {NodeBlobBytesConverter} from '../node-blob-converter.js';
 import {DataSource} from 'typeorm';
+
+export function resolveDataSourceDatabasePath(databasePath?: string): string {
+  return traceDebugFunction(
+    'resolveDataSourceDatabasePath',
+    {databasePath},
+    () => databasePath ?? getDatabasePath('database.db'),
+  );
+}
 
 @Injectable()
 export class DataSourceProvider implements OnModuleInit, OnModuleDestroy {
@@ -18,6 +27,9 @@ export class DataSourceProvider implements OnModuleInit, OnModuleDestroy {
   constructor(
     /*private configService: ConfigService,*/
     @Inject('LOGGER') private logger: Logger,
+    @Optional()
+    @Inject('ACDB_DATABASE_PATH')
+    private readonly databasePath?: string,
   ) {}
 
   async onModuleInit() {
@@ -47,7 +59,7 @@ export class DataSourceProvider implements OnModuleInit, OnModuleDestroy {
 
     return new DataSource({
       type: 'sqlite',
-      database: getDatabasePath('database.db'),
+      database: resolveDataSourceDatabasePath(this.databasePath),
       ...base,
       extra: {
         connectionLimit: 10,
@@ -80,7 +92,9 @@ export class DataSourceProvider implements OnModuleInit, OnModuleDestroy {
 
   async onModuleDestroy() {
     if (this.instance) {
-      await this.instance.destroy();
+      if (this.instance.isInitialized) {
+        await this.instance.destroy();
+      }
       this.instance = null;
     }
   }

@@ -4,7 +4,7 @@
  */
 
 import {randomUUID} from 'node:crypto';
-import {mkdir, readFile} from 'node:fs/promises';
+import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {traceDebugFunction, withFunctionTraceLogger} from '@arc/core';
 import type {Logger} from '@arc/core';
@@ -21,6 +21,7 @@ import type {
   TransportConfig,
 } from '@arc/logger';
 import {getDatabasePath} from '@arc/api/dist/infrastructure-wrapper/database/database-path.js';
+import {reserveCliRunFiles} from './run-files.js';
 
 const CLI_SERVICE_NAME = 'acdb-convert';
 const CONFIG_FILE_NAME = 'acdb-convert.config.json';
@@ -36,6 +37,21 @@ const LOG_LEVELS = [
 ] as const;
 
 type CliLogLevel = (typeof LOG_LEVELS)[number];
+
+export function resolveCliLogLevel(
+  configuredLevel: CliLogLevel,
+  forceDebug: boolean,
+): CliLogLevel {
+  return traceDebugFunction(
+    'resolveCliLogLevel',
+    {configuredLevel, forceDebug},
+    () => (forceDebug ? 'debug' : configuredLevel),
+  );
+}
+
+interface CreateCliLoggingOptions {
+  readonly forceDebug?: boolean;
+}
 
 const cliProducerIdentity: LogProducerIdentity = Object.freeze({
   serviceName: CLI_SERVICE_NAME,
@@ -216,6 +232,7 @@ function formatTextField(value: unknown): string {
 export interface CliLogging {
   readonly logger: Logger;
   readonly logFilePath: string;
+  readonly databaseFilePath: string;
   flush(): Promise<void>;
 }
 
@@ -247,35 +264,48 @@ function formatTimestamp(date: Date): string {
   );
 }
 
-export function createCliLogging(): Promise<CliLogging> {
+export function createCliLogging(
+  options: CreateCliLoggingOptions = {},
+): Promise<CliLogging> {
   return traceDebugFunction(
     'createCliLogging',
-    {},
-    () => withFunctionTraceLogger(bootstrapLogger, createCliLoggingInternal),
+    {options},
+    () =>
+      withFunctionTraceLogger(bootstrapLogger, () =>
+        createCliLoggingInternal(options),
+      ),
     bootstrapLogger,
   );
 }
 
-async function createCliLoggingInternal(): Promise<CliLogging> {
+async function createCliLoggingInternal(
+  options: CreateCliLoggingOptions,
+): Promise<CliLogging> {
   return traceDebugFunction(
     'createCliLoggingInternal',
-    {},
+    {options},
     async () => {
       const startedAt = new Date();
       const timestamp = formatTimestamp(startedAt);
       const appDataDirectory = path.dirname(getDatabasePath('database.db'));
       const configPath = path.join(appDataDirectory, CONFIG_FILE_NAME);
-      const logLevel = await readCliLogLevel(configPath);
+      const configuredLogLevel = await readCliLogLevel(configPath);
+      const logLevel = resolveCliLogLevel(
+        configuredLogLevel,
+        options.forceDebug ?? false,
+      );
       const logRoot = path.join(appDataDirectory, 'logs', 'acdb-convert');
-      await mkdir(logRoot, {recursive: true});
+      const runFiles = await reserveCliRunFiles(logRoot, timestamp);
 
       const consoleTransport = new ConsoleTransport();
       const fileTransport = new FileTransport();
       const formattedConsoleTransport = {
         create(config: TransportConfig): PinoTransportConfig {
           const destination = consoleTransport.create(config);
-          const flushableDestination = destination.stream as
-            typeof destination.stream & {flushSync?: () => void};
+          const flushableDestination =
+            destination.stream as typeof destination.stream & {
+              flushSync?: () => void;
+            };
           const stream: PinoTransportConfig['stream'] & {
             flushSync(): void;
           } = {
@@ -298,7 +328,7 @@ async function createCliLoggingInternal(): Promise<CliLogging> {
           return destination;
         },
       };
-      const filename = `acdb-convert-log-${timestamp}.log`;
+      const filename = path.basename(runFiles.logFilePath);
       const pinoLogger = new LoggerFactory().createLogger({
         level: logLevel,
         transports: [
@@ -314,7 +344,6 @@ async function createCliLoggingInternal(): Promise<CliLogging> {
         ],
       });
 
-      const logFilePath = path.join(logRoot, filename);
       const logger = new PinoLogService(
         pinoLogger,
         cliProducerIdentity,
@@ -330,7 +359,8 @@ async function createCliLoggingInternal(): Promise<CliLogging> {
 
       const result: CliLogging = {
         logger,
-        logFilePath,
+        logFilePath: runFiles.logFilePath,
+        databaseFilePath: runFiles.databaseFilePath,
         flush: () =>
           traceDebugFunction(
             'CliLogging.flush',

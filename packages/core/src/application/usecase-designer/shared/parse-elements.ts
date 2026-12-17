@@ -675,5 +675,5 @@ function computeArrayLength(
     }
   }
 
-  return Math.trunc(evaluateFormula(formula, variables));
+  return evaluateFormula(formula, variables);
 }

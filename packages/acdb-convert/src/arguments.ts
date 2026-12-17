@@ -13,12 +13,15 @@ export type CliOptions =
       readonly acdbPath?: string;
       readonly outputDir?: string;
       readonly debug: boolean;
+      readonly force: boolean;
+      readonly retainIds: boolean;
     }
   | {
       readonly operation: 'json';
       readonly treeDir: string;
       readonly workspaceFormat: 'qwsp' | 'awsp';
       readonly outputDir?: string;
+      readonly debug: boolean;
       readonly force: boolean;
     };
 
@@ -71,7 +74,7 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
       '--acdb',
       '--output-dir',
     ]);
-    const booleanOptions = new Set(['--debug', '--force']);
+    const booleanOptions = new Set(['--debug', '--force', '--retain-ids']);
 
     for (let index = 0; index < argv.length; index += 1) {
       const argument = argv[index]!;
@@ -127,9 +130,9 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
         : undefined;
     const outputDir = values.get('--output-dir');
     if (reverseSelector) {
-      if (values.has('--acdb') || switches.has('--debug')) {
+      if (values.has('--acdb') || switches.has('--retain-ids')) {
         throw new CliUsageError(
-          '--acdb and --debug are valid only for forward conversion.',
+          '--acdb and --retain-ids are valid only for forward conversion.',
         );
       }
       return {
@@ -139,15 +142,10 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
           treeDir: values.get(reverseSelector)!,
           workspaceFormat: reverseSelector === '--json2qact' ? 'qwsp' : 'awsp',
           ...(outputDir ? {outputDir} : {}),
+          debug: switches.has('--debug'),
           force: switches.has('--force'),
         },
       };
-    }
-
-    if (switches.has('--force')) {
-      throw new CliUsageError(
-        '--force is valid only with --json2qact or --json2arc.',
-      );
     }
 
     const operation = values.has('--qwsp') ? 'qwsp' : 'awsp';
@@ -172,6 +170,8 @@ export function parseArguments(argv: readonly string[]): ParsedArguments {
         ...(acdbPath ? {acdbPath} : {}),
         ...(outputDir ? {outputDir} : {}),
         debug: switches.has('--debug'),
+        force: switches.has('--force'),
+        retainIds: switches.has('--retain-ids'),
       },
     };
   });
@@ -188,46 +188,52 @@ export function renderHelp(
       const providerText = qwspAvailable ? 'available' : 'not available';
       if (topic === 'qwsp') {
         return [
-          'Usage: acdb-convert --qwsp <file.qwsp> [--acdb <file.acdb>] [--output-dir <dir>] [--debug]',
+          'Usage: acdb-convert --qwsp <file.qwsp> [--acdb <file.acdb>] [--output-dir <dir>] [--retain-ids] [--force] [--debug]',
           '',
           'Convert an encrypted QWSP workspace and its paired ACDB file to a JSON tree.',
           `The optional QWSP provider is ${providerText}. This operation requires it.`,
           'If --acdb is omitted, acdbFilePath in the workspace header is used.',
-          '--output-dir names the JSON output directory. --debug emits debug JSON.',
+          '--force recursively replaces an existing JSON output folder, protects the workspace and ACDB inputs, and fails if deletion is unsuccessful.',
+          '--retain-ids emits ID-rich JSON. --debug enables DEBUG logging and retains the runtime database.',
         ].join('\n');
       }
       if (topic === 'awsp') {
         return [
-          'Usage: acdb-convert --awsp <file.awsp> [--acdb <file.acdb>] [--output-dir <dir>] [--debug]',
+          'Usage: acdb-convert --awsp <file.awsp> [--acdb <file.acdb>] [--output-dir <dir>] [--retain-ids] [--force] [--debug]',
           '',
           'Convert an AWSP workspace and its paired ACDB file to a JSON tree.',
           `QWSP provider status: ${providerText}; it is not needed for AWSP input.`,
           'If --acdb is omitted, acdbFilePath in the workspace header is used.',
-          '--output-dir names the JSON output directory. --debug emits debug JSON.',
+          '--force recursively replaces an existing JSON output folder, protects the workspace and ACDB inputs, and fails if deletion is unsuccessful.',
+          '--retain-ids emits ID-rich JSON. --debug enables DEBUG logging and retains the runtime database.',
         ].join('\n');
       }
       if (topic === 'json') {
         return [
-          'Usage: acdb-convert --json2qact <tree-dir> [--output-dir <dir>] [--force]',
-          '       acdb-convert --json2arc <tree-dir> [--output-dir <dir>] [--force]',
+          'Usage: acdb-convert --json2qact <tree-dir> [--output-dir <dir>] [--force] [--debug]',
+          '       acdb-convert --json2arc <tree-dir> [--output-dir <dir>] [--force] [--debug]',
           '',
           'Convert a JSON tree to audio_cal.acdb and a workspace file.',
           `--json2qact always writes QWSP and requires the optional provider (${providerText}).`,
           '--json2arc always writes AWSP and does not require the QWSP provider.',
           '--output-dir selects the parent directory for the <tree-stem> output folder.',
-          '--force replaces only existing audio_cal.acdb and workspacefile files.',
+          '--force replaces the complete forward JSON output folder after protecting inputs; in reverse it replaces only the generated ACDB and workspace files.',
+          '--debug enables DEBUG logging and retains the runtime database.',
         ].join('\n');
       }
       return [
         'Usage:',
-        '  acdb-convert --qwsp <file.qwsp> [--acdb <file.acdb>] [--output-dir <dir>] [--debug]',
-        '  acdb-convert --awsp <file.awsp> [--acdb <file.acdb>] [--output-dir <dir>] [--debug]',
-        '  acdb-convert --json2qact <tree-dir> [--output-dir <dir>] [--force]',
-        '  acdb-convert --json2arc <tree-dir> [--output-dir <dir>] [--force]',
+        '  acdb-convert --qwsp <file.qwsp> [--acdb <file.acdb>] [--output-dir <dir>] [--retain-ids] [--force] [--debug]',
+        '  acdb-convert --awsp <file.awsp> [--acdb <file.acdb>] [--output-dir <dir>] [--retain-ids] [--force] [--debug]',
+        '  acdb-convert --json2qact <tree-dir> [--output-dir <dir>] [--force] [--debug]',
+        '  acdb-convert --json2arc <tree-dir> [--output-dir <dir>] [--force] [--debug]',
         '  acdb-convert --help [qwsp|awsp|json]',
         '',
         `QWSP provider: ${providerText}. --json2qact requires it; --json2arc always writes AWSP.`,
-        '--force replaces only reverse-conversion output files.',
+        '--force: forward replaces the complete JSON output folder; reverse replaces only ACDB and workspace output files.',
+        'Forward --force protects input files and exits with an error if it cannot delete the output folder.',
+        '--retain-ids selects ID-rich forward JSON output.',
+        '--debug enables DEBUG logging and retains the runtime database.',
       ].join('\n');
     },
   );

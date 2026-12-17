@@ -15,7 +15,9 @@ import {convertForward, convertReverse} from './conversion.js';
 export async function main(argv: readonly string[] = process.argv.slice(2)) {
   let logging: Awaited<ReturnType<typeof createCliLogging>>;
   try {
-    logging = await createCliLogging();
+    logging = await createCliLogging({
+      forceDebug: argv.some(argument => argument === '--debug'),
+    });
   } catch (error) {
     const normalized =
       error instanceof Error ? error : new Error(String(error));
@@ -55,9 +57,19 @@ export async function main(argv: readonly string[] = process.argv.slice(2)) {
         }
 
         if (parsed.options.operation === 'json') {
-          await convertReverse(parsed.options, provider, logging.logger);
+          await convertReverse(
+            parsed.options,
+            provider,
+            logging.logger,
+            logging.databaseFilePath,
+          );
         } else {
-          await convertForward(parsed.options, provider, logging.logger);
+          await convertForward(
+            parsed.options,
+            provider,
+            logging.logger,
+            logging.databaseFilePath,
+          );
         }
 
         logging.logger.logInfo({

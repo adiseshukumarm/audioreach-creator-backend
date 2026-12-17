@@ -580,6 +580,7 @@ export class TypeOrmBulkReadQueryService implements BulkReadQueryService {
       .createQueryBuilder('sm')
       .leftJoinAndSelect('sm.subgraph', 'sg')
       .leftJoinAndSelect('sm.definition', 'smd')
+      .leftJoinAndSelect('smd.processor', 'smd_processor')
       .leftJoinAndSelect('sm.container', 'c')
       .leftJoinAndSelect('sm.spfModulePropertiesData', 'smpd')
       .leftJoinAndSelect('smpd.propertyDefinition', 'mpd')
@@ -685,6 +686,7 @@ export class TypeOrmBulkReadQueryService implements BulkReadQueryService {
     Array<{
       instanceNaturalId: number;
       moduleNaturalId: number;
+      processorNaturalId?: number;
       containerNaturalId: number;
       maxInputPorts: number;
       maxOutputPorts: number;
@@ -697,6 +699,7 @@ export class TypeOrmBulkReadQueryService implements BulkReadQueryService {
       Array<{
         instanceNaturalId: number;
         moduleNaturalId: number;
+        processorNaturalId?: number;
         containerNaturalId: number;
         maxInputPorts: number;
         maxOutputPorts: number;
@@ -714,6 +717,9 @@ export class TypeOrmBulkReadQueryService implements BulkReadQueryService {
       map.get(sgId)!.push({
         instanceNaturalId: sm.naturalId,
         moduleNaturalId: sm.definition!.naturalId,
+        ...(sm.definition!.processor?.naturalId !== undefined
+          ? {processorNaturalId: sm.definition!.processor.naturalId}
+          : {}),
         containerNaturalId: sm.container!.naturalId,
         maxInputPorts: dataPorts.filter(
           dp => dp.portIoType === PORT_IO_TYPE.Input,

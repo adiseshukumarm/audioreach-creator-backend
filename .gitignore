@@ -71,6 +71,6 @@ AGENTS.md
 .mcp.json
 
 # Documentation plans
-docs/**/plans/
-packages/acdb-convert/test-vector/valid-open-project/acdb_cal_json_old/
-packages/acdb-convert/test-vector/valid-open-project/acdb_cal_json/
+**/docs/**/plans/
+packages/acdb-convert/test-vector/**/acdb_cal_json*/
+packages/acdb-convert/test-vector/**/reverse/

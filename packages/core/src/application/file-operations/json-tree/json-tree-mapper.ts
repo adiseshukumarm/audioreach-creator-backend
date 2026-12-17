@@ -4,7 +4,11 @@
  */
 
 import {traceDebugFunction} from '../../../shared/types/logger.interface.js';
-import type {DownloadEntities} from '../../ports/persistence/query-services/bulk-read/bulk-read-query-service.js';
+import type {Logger} from '../../../shared/types/logger.interface.js';
+import type {
+  DownloadEntities,
+  SpfModuleDefinitionDownloadModel,
+} from '../../ports/persistence/query-services/bulk-read/bulk-read-query-service.js';
 import type {WorkspaceJsonDocuments} from '../download-file/download-file.query.js';
 import type {ElementData} from '../../../domain/entities/definitions/common/types/element-data.js';
 import type {
@@ -153,15 +157,74 @@ function json(value: unknown): string {
 
 const outputPathKeys = new WeakMap<Map<string, string>, Set<string>>();
 
+function logJsonTreeProgress(
+  logger: Logger | undefined,
+  level: 'info' | 'verbose',
+  eventName: string,
+  description: string,
+): void {
+  if (!logger) return;
+  try {
+    const data = {
+      eventName,
+      description,
+      component: 'JsonTreeWriter',
+      tag: 'json-tree-progress',
+    };
+    if (level === 'info') logger.logInfo(data);
+    else logger.logVerbose(data);
+  } catch {
+    // Progress logging must not change conversion behavior.
+  }
+}
+
+function logJsonTreePhase(
+  logger: Logger | undefined,
+  outcome: 'started' | 'completed',
+  number: number,
+  name: string,
+  details: string,
+): void {
+  logJsonTreeProgress(
+    logger,
+    'info',
+    `json-tree.phase.${outcome}`,
+    `Phase ${number}/8 ${outcome}: ${name}. ${details}`,
+  );
+}
+
+function logJsonTreeGroup(
+  logger: Logger | undefined,
+  outcome: 'started' | 'completed',
+  name: string,
+  details: string,
+): void {
+  logJsonTreeProgress(
+    logger,
+    'info',
+    `json-tree.group.${outcome}`,
+    `Output group '${name}' ${outcome}. ${details}`,
+  );
+}
+
 function setOutputFile(
   output: Map<string, string>,
   relativePath: string,
   content: string,
+  logger?: Logger,
 ): void {
   return traceDebugFunction(
     'setOutputFile',
     {output: output, relativePath: relativePath, content: content},
     () => {
+      const itemNumber = output.size + 1;
+      const contentLength = content.length;
+      logJsonTreeProgress(
+        logger,
+        'verbose',
+        'json-tree.item.started',
+        `Output item ${itemNumber} started: '${relativePath}' (string length=${contentLength}).`,
+      );
       const normalizedPath = relativePath.replaceAll('\\', '/').toLowerCase();
       let normalizedPaths = outputPathKeys.get(output);
       if (!normalizedPaths) {
@@ -181,6 +244,12 @@ function setOutputFile(
       }
       normalizedPaths.add(normalizedPath);
       output.set(relativePath, content);
+      logJsonTreeProgress(
+        logger,
+        'verbose',
+        'json-tree.item.completed',
+        `Output item ${itemNumber} completed: '${relativePath}' (string length=${contentLength}).`,
+      );
     },
   );
 }
@@ -269,20 +338,148 @@ function naturalId(value: unknown, label: string): number {
   });
 }
 
-function elementInput(definition: JsonRecord, rawValue: unknown): ElementData {
+function calibrationElementInput(
+  definition: JsonRecord,
+  value: unknown,
+  label: string,
+  legacyRetainIdsHex = false,
+): {value: unknown; encodedHex?: string} {
+  return traceDebugFunction(
+    'calibrationElementInput',
+    {
+      definition: definition,
+      value: value,
+      label: label,
+      legacyRetainIdsHex: legacyRetainIdsHex,
+    },
+    () => {
+      if (typeof value !== 'string' || !/^0x/i.test(value)) return {value};
+
+      const match = /^0x([\da-f]*)$/i.exec(value);
+      if (!match) throw new Error(`${label} is not a valid hexadecimal value.`);
+      const body = match[1]!;
+      const dataType = String(definition['dataType'] ?? 'RawData');
+      if (dataType === 'RawData') {
+        if (body.length % 2 !== 0)
+          throw new Error(`${label} RawData hex value must contain whole bytes.`);
+        const normalizedBody = body.toUpperCase();
+        const encodedBody = legacyRetainIdsHex
+          ? normalizedBody.match(/.{2}/g)?.reverse().join('') ?? ''
+          : normalizedBody;
+        return {value: normalizedBody, encodedHex: `0x${encodedBody}`};
+      }
+
+      const byteWidth =
+        dataType === 'UInt8' || dataType === 'Int8'
+          ? 1
+          : dataType === 'UInt16' || dataType === 'Int16'
+            ? 2
+            : dataType === 'UInt32' ||
+                dataType === 'Int32' ||
+                dataType === 'Float'
+              ? 4
+              : dataType === 'UInt64' ||
+                  dataType === 'Int64' ||
+                  dataType === 'Double'
+                ? 8
+                : undefined;
+      if (byteWidth === undefined)
+        throw new Error(`${label} uses unsupported data type '${dataType}'.`);
+      if (body.length !== byteWidth * 2) {
+        throw new Error(
+          `${label} must contain ${byteWidth} encoded byte(s) for ${dataType}; received ${body.length / 2}.`,
+        );
+      }
+
+      const normalizedHex = `0x${body.toUpperCase()}`;
+      const unsignedValue = BigInt(normalizedHex);
+      let semanticValue: string;
+      switch (dataType) {
+        case 'Int8':
+          semanticValue = BigInt.asIntN(8, unsignedValue).toString();
+          break;
+        case 'Int16':
+          semanticValue = BigInt.asIntN(16, unsignedValue).toString();
+          break;
+        case 'Int32':
+          semanticValue = BigInt.asIntN(32, unsignedValue).toString();
+          break;
+        case 'Int64':
+          semanticValue = BigInt.asIntN(64, unsignedValue).toString();
+          break;
+        case 'UInt64':
+          semanticValue = unsignedValue.toString();
+          break;
+        case 'Float':
+        case 'Double': {
+          const bytes = new Uint8Array(byteWidth);
+          for (let index = 0; index < byteWidth; index += 1) {
+            const sourceIndex = (byteWidth - index - 1) * 2;
+            bytes[index] = Number.parseInt(
+              body.slice(sourceIndex, sourceIndex + 2),
+              16,
+            );
+          }
+          const view = new DataView(bytes.buffer);
+          semanticValue = String(
+            dataType === 'Float'
+              ? view.getFloat32(0, true)
+              : view.getFloat64(0, true),
+          );
+          break;
+        }
+        default:
+          semanticValue = Number(unsignedValue).toString();
+          break;
+      }
+      return {value: semanticValue, encodedHex: normalizedHex};
+    },
+  );
+}
+
+function elementInput(
+  definition: JsonRecord,
+  rawValue: unknown,
+  calibrationHex: boolean,
+): ElementData {
   return traceDebugFunction(
     'elementInput',
-    {definition: definition, rawValue: rawValue},
+    {
+      definition: definition,
+      rawValue: rawValue,
+      calibrationHex: calibrationHex,
+    },
     () => {
       const elementType = String(definition['elementType'] ?? '');
       const name = String(definition['name'] ?? 'value');
-      const value =
+      const encodedObject =
         typeof rawValue === 'object' &&
         rawValue !== null &&
-        !Array.isArray(rawValue) &&
-        typeof (rawValue as JsonRecord)['value'] === 'string'
-          ? (rawValue as JsonRecord)['value']
+        !Array.isArray(rawValue)
+          ? (rawValue as JsonRecord)
+          : undefined;
+      let value =
+        encodedObject && typeof encodedObject['value'] === 'string'
+          ? encodedObject['value']
           : rawValue;
+      let encodedHex: string | undefined;
+      let legacyRetainIdsHex = false;
+      if (calibrationHex && encodedObject) {
+        if (typeof encodedObject['hex'] === 'string') {
+          value = encodedObject['hex'];
+          legacyRetainIdsHex = true;
+        }
+      }
+      if (calibrationHex && elementType === 'ConfigElement') {
+        const normalized = calibrationElementInput(
+          definition,
+          value,
+          `Payload value '${name}'`,
+          legacyRetainIdsHex,
+        );
+        value = normalized.value;
+        encodedHex = normalized.encodedHex;
+      }
       if (elementType === 'ConfigElement') {
         if (typeof value !== 'string' && typeof value !== 'number') {
           throw new Error(`Payload value '${name}' must be a scalar string.`);
@@ -291,6 +488,7 @@ function elementInput(definition: JsonRecord, rawValue: unknown): ElementData {
           type: 'ConfigElement',
           name,
           value: String(value),
+          ...(encodedHex ? {encodedHex} : {}),
           dataType: String(
             definition['dataType'] ?? 'RawData',
           ) as ConfigInput['dataType'],
@@ -313,7 +511,11 @@ function elementInput(definition: JsonRecord, rawValue: unknown): ElementData {
           isReadOnly: false,
           value: children.map(child => {
             return traceDebugFunction('callback@228:27', {child: child}, () =>
-              elementInput(child, object[String(child['name'] ?? '')]),
+              elementInput(
+                child,
+                object[String(child['name'] ?? '')],
+                calibrationHex,
+              ),
             );
           }),
         } as unknown as ElementData;
@@ -338,7 +540,7 @@ function elementInput(definition: JsonRecord, rawValue: unknown): ElementData {
           isReadOnly: false,
           value: value.map(item => {
             return traceDebugFunction('callback@249:24', {item: item}, () =>
-              elementInput(template as JsonRecord, item),
+              elementInput(template as JsonRecord, item, calibrationHex),
             );
           }),
         } as unknown as ElementData;
@@ -354,10 +556,16 @@ function encodePayload(
   value: unknown,
   elementsStructure: string,
   label: string,
+  calibrationHex = false,
 ): Uint8Array {
   return traceDebugFunction(
     'encodePayload',
-    {value: value, elementsStructure: elementsStructure, label: label},
+    {
+      value: value,
+      elementsStructure: elementsStructure,
+      label: label,
+      calibrationHex: calibrationHex,
+    },
     () => {
       const source =
         typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -371,10 +579,19 @@ function encodePayload(
           'callback@269:35',
           {definition: definition},
           () =>
-            elementInput(definition, source[String(definition['name'] ?? '')]),
+            elementInput(
+              definition,
+              source[String(definition['name'] ?? '')],
+              calibrationHex,
+            ),
         );
       });
-      const result = serializeParameterData({elementsStructure}, elements);
+      const result = serializeParameterData(
+        {elementsStructure},
+        elements,
+        undefined,
+        {preserveEncodedHex: calibrationHex},
+      );
       if (!result.ok)
         throw new Error(`${label} cannot be encoded: ${result.error}`);
       return result.value;
@@ -553,14 +770,73 @@ function isEcDataLink(
 function elementValue(
   element: Record<string, unknown>,
   debug: boolean,
+  calibrationHex: boolean,
 ): unknown {
   return traceDebugFunction(
     'elementValue',
-    {element: element, debug: debug},
+    {element: element, debug: debug, calibrationHex: calibrationHex},
     () => {
       switch (element['type']) {
         case 'ConfigElement': {
           const value = String(element['value'] ?? '');
+          if (calibrationHex) {
+            const dataType = String(element['dataType'] ?? 'RawData');
+            const encodedValue =
+              dataType === 'RawData'
+                ? `0x${value.replace(/^0x/i, '').toUpperCase()}`
+                : element['encodedHex'];
+            if (
+              typeof encodedValue !== 'string' ||
+              !/^0x[\da-f]*$/i.test(encodedValue)
+            ) {
+              throw new Error(
+                `Calibration element '${String(element['name'] ?? 'value')}' has no valid encoded hexadecimal value.`,
+              );
+            }
+            const normalizedEncodedValue = `0x${encodedValue.slice(2).toUpperCase()}`;
+            if (dataType !== 'RawData') {
+              const expectedWidth =
+                dataType === 'UInt8' || dataType === 'Int8'
+                  ? 2
+                  : dataType === 'UInt16' || dataType === 'Int16'
+                    ? 4
+                    : dataType === 'UInt32' ||
+                        dataType === 'Int32' ||
+                        dataType === 'Float'
+                      ? 8
+                      : dataType === 'UInt64' ||
+                          dataType === 'Int64' ||
+                          dataType === 'Double'
+                        ? 16
+                        : undefined;
+              if (
+                expectedWidth === undefined ||
+                normalizedEncodedValue.length !== expectedWidth + 2
+              ) {
+                throw new Error(
+                  `Calibration element '${String(element['name'] ?? 'value')}' has an encoded value with invalid width for ${dataType}.`,
+                );
+              }
+            } else if ((normalizedEncodedValue.length - 2) % 2 !== 0) {
+              throw new Error(
+                `Calibration RawData element '${String(element['name'] ?? 'value')}' does not contain whole bytes.`,
+              );
+            }
+            if (!debug) return normalizedEncodedValue;
+            const rangeList = Array.isArray(element['rangeList'])
+              ? (element['rangeList'] as Array<Record<string, unknown>>)
+              : [];
+            const valueName = rangeList.find(item => {
+              return traceDebugFunction(
+                'callback@378:9',
+                {item: item},
+                () => String(item['value']) === value,
+              );
+            })?.['name'];
+            return valueName
+              ? {value: normalizedEncodedValue, valueName: String(valueName)}
+              : normalizedEncodedValue;
+          }
           if (!debug) return value;
           const rangeList = Array.isArray(element['rangeList'])
             ? (element['rangeList'] as Array<Record<string, unknown>>)
@@ -596,7 +872,7 @@ function elementValue(
                 `Payload contains a duplicate element name '${name}'.`,
               );
             }
-            output[name] = elementValue(child, debug);
+            output[name] = elementValue(child, debug, calibrationHex);
           }
           return output;
         }
@@ -615,13 +891,13 @@ function elementValue(
           ) {
             return children.map(child => {
               return traceDebugFunction('callback@413:29', {child: child}, () =>
-                elementValue(child, debug),
+                elementValue(child, debug, calibrationHex),
               );
             });
           }
           return children.map(child => {
             return traceDebugFunction('callback@415:27', {child: child}, () =>
-              elementValue(child, debug),
+              elementValue(child, debug, calibrationHex),
             );
           });
         }
@@ -638,10 +914,16 @@ function simplifyPayload(
   payload: Uint8Array,
   structure: string | undefined,
   debug: boolean,
+  calibrationHex = false,
 ): JsonRecord {
   return traceDebugFunction(
     'simplifyPayload',
-    {payload: payload, structure: structure, debug: debug},
+    {
+      payload: payload,
+      structure: structure,
+      debug: debug,
+      calibrationHex: calibrationHex,
+    },
     () => {
       if (!structure) {
         if (payload.byteLength === 0) return {};
@@ -669,7 +951,7 @@ function simplifyPayload(
             `Payload contains a duplicate element name '${name}'.`,
           );
         }
-        result[name] = elementValue(element, debug);
+        result[name] = elementValue(element, debug, calibrationHex);
       }
       return result;
     },
@@ -679,6 +961,8 @@ function simplifyPayload(
 interface NamedModule {
   readonly name: string;
   readonly moduleId: number;
+  readonly processorNaturalId: number | undefined;
+  readonly definition: SpfModuleDefinitionDownloadModel;
   readonly containerId: number;
   readonly inPorts: Map<number, string>;
   readonly outPorts: Map<number, string>;
@@ -691,12 +975,179 @@ interface NamedSubgraph {
   readonly modules: Map<number, NamedModule>;
 }
 
+function resolveSpfModuleDefinition(
+  definitions: readonly SpfModuleDefinitionDownloadModel[],
+  moduleNaturalId: number,
+  processorNaturalId: number | undefined,
+): SpfModuleDefinitionDownloadModel {
+  return traceDebugFunction(
+    'resolveSpfModuleDefinition',
+    {moduleNaturalId, processorNaturalId},
+    () => {
+      const moduleDefinitions = definitions.filter(
+        definition => definition.naturalId === moduleNaturalId,
+      );
+      if (moduleDefinitions.length === 0) {
+        throw new Error(
+          'Module definition ' + hex(moduleNaturalId) + ' is missing.',
+        );
+      }
+
+      if (processorNaturalId !== undefined) {
+        const processorDefinitions = moduleDefinitions.filter(definition =>
+          definition.supportedProcessorIds.includes(processorNaturalId),
+        );
+        if (processorDefinitions.length === 1) return processorDefinitions[0]!;
+        if (processorDefinitions.length > 1) {
+          throw new Error(
+            'Module definition ' +
+              hex(moduleNaturalId) +
+              ' is ambiguous for processor ' +
+              hex(processorNaturalId) +
+              '.',
+          );
+        }
+
+        if (
+          moduleDefinitions.length === 1 &&
+          moduleDefinitions[0]!.supportedProcessorIds.length === 0
+        ) {
+          return moduleDefinitions[0]!;
+        }
+        throw new Error(
+          'Module definition ' +
+            hex(moduleNaturalId) +
+            ' has no variant for processor ' +
+            hex(processorNaturalId) +
+            '.',
+        );
+      }
+
+      if (moduleDefinitions.length === 1) return moduleDefinitions[0]!;
+      const processorIds = [
+        ...new Set(
+          moduleDefinitions.flatMap(
+            definition => definition.supportedProcessorIds,
+          ),
+        ),
+      ];
+      throw new Error(
+        'Module definition ' +
+          hex(moduleNaturalId) +
+          ' is ambiguous without a processor ID' +
+          (processorIds.length > 0
+            ? ' (supported processors: ' +
+              processorIds.map(hex).join(', ') +
+              ')'
+            : '') +
+          '.',
+      );
+    },
+  );
+}
+
+function resolveJsonSpfModuleDefinition(
+  definitions: readonly JsonRecord[],
+  moduleNaturalId: number,
+  processorNaturalId: number | undefined,
+  context: string,
+): JsonRecord {
+  return traceDebugFunction(
+    'resolveJsonSpfModuleDefinition',
+    {moduleNaturalId, processorNaturalId, context},
+    () => {
+      const moduleDefinitions = definitions.filter(definition =>
+        traceDebugFunction(
+          'resolveJsonSpfModuleDefinition.filterModule',
+          {definition, moduleNaturalId},
+          () =>
+            naturalId(definition['id'], `${context} module id`) ===
+            moduleNaturalId,
+        ),
+      );
+      if (moduleDefinitions.length === 0) {
+        throw new Error(
+          `${context} references missing SPF module definition ${hex(moduleNaturalId)}.`,
+        );
+      }
+
+      if (processorNaturalId !== undefined) {
+        const soleDefinitionProcessors =
+          moduleDefinitions.length === 1
+            ? moduleDefinitions[0]!['processors']
+            : undefined;
+        const processorDefinitions = moduleDefinitions.filter(definition => {
+          return traceDebugFunction(
+            'resolveJsonSpfModuleDefinition.filterProcessor',
+            {definition, processorNaturalId},
+            () => {
+              const processors = Array.isArray(definition['processors'])
+                ? definition['processors']
+                : [];
+              const processorIds = processors.map((processor, index) => {
+                const processorRecord = getObject(processor);
+                return naturalId(
+                  processorRecord['id'] ?? processor,
+                  `${context} definition processor ${index}`,
+                );
+              });
+              return processorIds.includes(processorNaturalId);
+            },
+          );
+        });
+        if (processorDefinitions.length === 1) return processorDefinitions[0]!;
+        if (
+          processorDefinitions.length === 0 &&
+          moduleDefinitions.length === 1 &&
+          (!Array.isArray(soleDefinitionProcessors) ||
+            soleDefinitionProcessors.length === 0)
+        ) {
+          return moduleDefinitions[0]!;
+        }
+        throw new Error(
+          `${context} cannot resolve SPF module definition ${hex(moduleNaturalId)} for processor ${hex(processorNaturalId)}${processorDefinitions.length > 1 ? ' because the match is ambiguous' : ''}.`,
+        );
+      }
+
+      if (moduleDefinitions.length === 1) return moduleDefinitions[0]!;
+      const processorIds = [
+        ...new Set(
+          moduleDefinitions.flatMap(definition => {
+            const processors = Array.isArray(definition['processors'])
+              ? definition['processors']
+              : [];
+            return processors.map((processor, index) => {
+              const processorRecord = getObject(processor);
+              return naturalId(
+                processorRecord['id'] ?? processor,
+                `${context} definition processor ${index}`,
+              );
+            });
+          }),
+        ),
+      ];
+      throw new Error(
+        `${context} has ambiguous SPF module definition ${hex(moduleNaturalId)} without a processor ID${processorIds.length > 0 ? ' (supported processors: ' + processorIds.map(hex).join(', ') + ')' : ''}.`,
+      );
+    },
+  );
+}
+
 export class JsonTreeWriter {
+  constructor(private readonly logger?: Logger) {}
+
   write(entities: DownloadEntities, debug: boolean): JsonOutput {
     return traceDebugFunction(
       'write',
       {entities: entities, debug: debug},
       () => {
+        logJsonTreePhase(
+          this.logger,
+          'started',
+          1,
+          'Prepare ordered inputs and lookup maps',
+          `Input counts: subgraphs=${entities.subgraphData?.length ?? 0}, usecases=${entities.usecaseData?.length ?? 0}, key definitions=${entities.keyDefinitions?.length ?? 0}.`,
+        );
         const output = new Map<string, string>();
         const keys = entities.keyDefinitions ?? [];
         const subgraphModels = sourceOrdered(
@@ -709,6 +1160,15 @@ export class JsonTreeWriter {
             );
           },
         );
+        const subgraphIdByInstanceId = new Map<number, number>();
+        for (const subgraph of subgraphModels) {
+          for (const module of subgraph.modules) {
+            subgraphIdByInstanceId.set(
+              module.instanceNaturalId,
+              subgraph.naturalId,
+            );
+          }
+        }
         const uiSubgraphs = entities.uiSubgraphs ?? [];
         const uiModules = entities.uiModules ?? [];
         const moduleDefinitions = entities.spfModuleDefinitions ?? [];
@@ -727,10 +1187,24 @@ export class JsonTreeWriter {
             ]);
           }),
         );
+        logJsonTreePhase(
+          this.logger,
+          'completed',
+          1,
+          'Prepare ordered inputs and lookup maps',
+          `Prepared subgraphs=${subgraphModels.length}, module owner entries=${subgraphIdByInstanceId.size}, usecases=${usecases.length}, key definitions=${keyById.size}.`,
+        );
         const subgraphNames = new Map<number, string>();
         const namedSubgraphs = new Map<number, NamedSubgraph>();
         const subgraphNameUsage = new Set<string>();
 
+        logJsonTreePhase(
+          this.logger,
+          'started',
+          2,
+          'Resolve readable subgraph and module names',
+          `Subgraphs=${subgraphModels.length}, modules=${subgraphModels.reduce((count, item) => count + item.modules.length, 0)}.`,
+        );
         for (const subgraph of subgraphModels) {
           const ui = uiSubgraphs.find(item => {
             return traceDebugFunction(
@@ -751,7 +1225,7 @@ export class JsonTreeWriter {
         for (const subgraph of subgraphModels) {
           const resolved = subgraphNames.get(subgraph.naturalId)!;
           const modules = new Map<number, NamedModule>();
-          const occurrences = new Map<number, number>();
+          const occurrences = new Map<string, number>();
           const moduleNames = new Set<string>();
           for (const module of sourceOrdered(subgraph.modules, item => {
             return traceDebugFunction(
@@ -760,21 +1234,17 @@ export class JsonTreeWriter {
               () => item.sourceEncounterOrder,
             );
           })) {
-            const definition = moduleDefinitions.find(item => {
-              return traceDebugFunction(
-                'callback@513:11',
-                {item: item},
-                () => item.naturalId === module.moduleNaturalId,
-              );
-            });
-            if (!definition) {
-              throw new Error(
-                `Module definition ${hex(module.moduleNaturalId)} is missing.`,
-              );
-            }
-            const occurrence =
-              (occurrences.get(module.moduleNaturalId) ?? 0) + 1;
-            occurrences.set(module.moduleNaturalId, occurrence);
+            const resolvedDefinition = resolveSpfModuleDefinition(
+              moduleDefinitions,
+              module.moduleNaturalId,
+              module.processorNaturalId,
+            );
+            const occurrenceKey =
+              module.moduleNaturalId +
+              ':' +
+              (module.processorNaturalId ?? 'unknown');
+            const occurrence = (occurrences.get(occurrenceKey) ?? 0) + 1;
+            occurrences.set(occurrenceKey, occurrence);
             const uiModule = uiModules.find(item => {
               return traceDebugFunction(
                 'callback@523:11',
@@ -783,14 +1253,14 @@ export class JsonTreeWriter {
               );
             });
             const moduleTypeName = fileName(
-              definition?.displayName ||
-                definition?.name ||
+              resolvedDefinition.displayName ||
+                resolvedDefinition.name ||
                 hex(module.moduleNaturalId),
             );
             const alias = sanitizeName(uiModule?.aliasName ?? '');
             const candidate = alias ? alias : `${moduleTypeName}_${occurrence}`;
             const name = uniqueName(candidate, moduleNames);
-            const definitionPorts = definition?.portGroups ?? [];
+            const definitionPorts = resolvedDefinition.portGroups ?? [];
             const inPorts = new Map<number, string>();
             const outPorts = new Map<number, string>();
             for (const group of definitionPorts) {
@@ -802,7 +1272,7 @@ export class JsonTreeWriter {
                 );
             }
             const controlPorts = new Map<number, string>();
-            for (const port of definition?.staticControlPorts ?? []) {
+            for (const port of resolvedDefinition.staticControlPorts ?? []) {
               controlPorts.set(
                 port.portNaturalId,
                 port.portName || hex(port.portNaturalId),
@@ -811,6 +1281,8 @@ export class JsonTreeWriter {
             modules.set(module.instanceNaturalId, {
               name,
               moduleId: module.moduleNaturalId,
+              processorNaturalId: module.processorNaturalId,
+              definition: resolvedDefinition,
               containerId: module.containerNaturalId,
               inPorts,
               outPorts,
@@ -824,6 +1296,27 @@ export class JsonTreeWriter {
           });
         }
 
+        logJsonTreePhase(
+          this.logger,
+          'completed',
+          2,
+          'Resolve readable subgraph and module names',
+          `Resolved subgraphs=${subgraphNames.size}, module instances=${[...namedSubgraphs.values()].reduce((count, item) => count + item.modules.size, 0)}.`,
+        );
+        logJsonTreePhase(
+          this.logger,
+          'started',
+          3,
+          'Emit subgraphs',
+          `Subgraph files=${subgraphModels.length}.`,
+        );
+        const subgraphsOutputStart = output.size;
+        logJsonTreeGroup(
+          this.logger,
+          'started',
+          'subgraphs',
+          `Items=${subgraphModels.length}.`,
+        );
         for (const subgraph of subgraphModels) {
           const resolved = subgraphNames.get(subgraph.naturalId)!;
           const modules = namedSubgraphs.get(subgraph.naturalId)!.modules;
@@ -913,17 +1406,11 @@ export class JsonTreeWriter {
               return traceDebugFunction('callback@616:17', {link: link}, () => {
                 const sourceSubgraph =
                   link.sourceSubgraphNaturalId ??
-                  findSubgraphForInstance(
-                    subgraphModels,
-                    link.sourceInstanceNaturalId,
-                  ) ??
+                  subgraphIdByInstanceId.get(link.sourceInstanceNaturalId) ??
                   subgraph.naturalId;
                 const destinationSubgraph =
                   link.destinationSubgraphNaturalId ??
-                  findSubgraphForInstance(
-                    subgraphModels,
-                    link.destinationInstanceNaturalId,
-                  );
+                  subgraphIdByInstanceId.get(link.destinationInstanceNaturalId);
                 return (
                   sourceSubgraph === subgraph.naturalId &&
                   (destinationSubgraph === subgraph.naturalId ||
@@ -945,6 +1432,7 @@ export class JsonTreeWriter {
                     subgraph.naturalId,
                     false,
                     link.sourceSubgraphNaturalId ?? subgraph.naturalId,
+                    subgraphIdByInstanceId,
                   ),
                   dst: endpoint(
                     namedSubgraphs,
@@ -955,6 +1443,7 @@ export class JsonTreeWriter {
                     subgraph.naturalId,
                     false,
                     link.destinationSubgraphNaturalId,
+                    subgraphIdByInstanceId,
                   ),
                   ...(isEcDataLink(
                     entities,
@@ -979,17 +1468,11 @@ export class JsonTreeWriter {
               return traceDebugFunction('callback@671:17', {link: link}, () => {
                 const sourceSubgraph =
                   link.sourceSubgraphNaturalId ??
-                  findSubgraphForInstance(
-                    subgraphModels,
-                    link.peer1InstanceNaturalId,
-                  ) ??
+                  subgraphIdByInstanceId.get(link.peer1InstanceNaturalId) ??
                   subgraph.naturalId;
                 const destinationSubgraph =
                   link.destinationSubgraphNaturalId ??
-                  findSubgraphForInstance(
-                    subgraphModels,
-                    link.peer2InstanceNaturalId,
-                  );
+                  subgraphIdByInstanceId.get(link.peer2InstanceNaturalId);
                 return (
                   sourceSubgraph === subgraph.naturalId &&
                   (destinationSubgraph === subgraph.naturalId ||
@@ -1011,6 +1494,7 @@ export class JsonTreeWriter {
                     subgraph.naturalId,
                     true,
                     link.sourceSubgraphNaturalId ?? subgraph.naturalId,
+                    subgraphIdByInstanceId,
                   ),
                   dst: endpoint(
                     namedSubgraphs,
@@ -1021,6 +1505,7 @@ export class JsonTreeWriter {
                     subgraph.naturalId,
                     true,
                     link.destinationSubgraphNaturalId,
+                    subgraphIdByInstanceId,
                   ),
                   properties:
                     link.heapId === undefined
@@ -1044,7 +1529,10 @@ export class JsonTreeWriter {
                 const named = modules.get(module.instanceNaturalId)!;
                 return {
                   name: named.name,
-                  ...(debug ? {moduleId: hex(named.moduleId)} : {}),
+                  moduleId: hex(named.moduleId),
+                  ...(named.processorNaturalId !== undefined
+                    ? {processorId: hex(named.processorNaturalId)}
+                    : {}),
                   ...(module.containerNaturalId
                     ? {containerId: hex(module.containerNaturalId)}
                     : {}),
@@ -1073,9 +1561,37 @@ export class JsonTreeWriter {
             output,
             `graphData/subgraphs/${resolved}.json`,
             json(subgraphJson),
+            this.logger,
           );
         }
+        logJsonTreeGroup(
+          this.logger,
+          'completed',
+          'subgraphs',
+          `Files emitted=${output.size - subgraphsOutputStart}.`,
+        );
+        logJsonTreePhase(
+          this.logger,
+          'completed',
+          3,
+          'Emit subgraphs',
+          `Files emitted=${output.size - subgraphsOutputStart}.`,
+        );
 
+        logJsonTreePhase(
+          this.logger,
+          'started',
+          4,
+          'Emit usecases',
+          `Usecase files=${usecases.length}.`,
+        );
+        const usecasesOutputStart = output.size;
+        logJsonTreeGroup(
+          this.logger,
+          'started',
+          'usecases',
+          `Items=${usecases.length}.`,
+        );
         const usecaseNames = new Map<number, string>();
         const usecaseNameUsage = new Set<string>();
         for (const [index, usecase] of usecases.entries()) {
@@ -1167,9 +1683,37 @@ export class JsonTreeWriter {
               GKV: gkv,
               subgraphPairs: pairs,
             }),
+            this.logger,
           );
         }
 
+        logJsonTreeGroup(
+          this.logger,
+          'completed',
+          'usecases',
+          `Files emitted=${output.size - usecasesOutputStart}.`,
+        );
+        logJsonTreePhase(
+          this.logger,
+          'completed',
+          4,
+          'Emit usecases',
+          `Files emitted=${output.size - usecasesOutputStart}.`,
+        );
+        logJsonTreePhase(
+          this.logger,
+          'started',
+          5,
+          'Emit containers and subsystems',
+          `Containers=${entities.containerData?.length ?? 0}, subsystems=${entities.uiSubsystems?.length ?? 0}.`,
+        );
+        const containersOutputStart = output.size;
+        logJsonTreeGroup(
+          this.logger,
+          'started',
+          'containers',
+          `Items=${entities.containerData?.length ?? 0}.`,
+        );
         for (const container of entities.containerData ?? []) {
           const properties: JsonRecord = {};
           for (const property of container.properties) {
@@ -1202,11 +1746,25 @@ export class JsonTreeWriter {
             output,
             `graphData/containers/${name}.json`,
             json({name, properties}),
+            this.logger,
           );
         }
 
         const subsystemNameUsage = new Set<string>();
         const subsystemNames = new Map<number, string>();
+        logJsonTreeGroup(
+          this.logger,
+          'completed',
+          'containers',
+          `Files emitted=${output.size - containersOutputStart}.`,
+        );
+        const subsystemsOutputStart = output.size;
+        logJsonTreeGroup(
+          this.logger,
+          'started',
+          'subsystems',
+          `Items=${entities.uiSubsystems?.length ?? 0}.`,
+        );
         for (const subsystem of entities.uiSubsystems ?? []) {
           subsystemNames.set(
             subsystem.subsystemNaturalId,
@@ -1253,12 +1811,80 @@ export class JsonTreeWriter {
                   }
                 : {}),
             }),
+            this.logger,
           );
         }
+        logJsonTreeGroup(
+          this.logger,
+          'completed',
+          'subsystems',
+          `Files emitted=${output.size - subsystemsOutputStart}.`,
+        );
+        logJsonTreePhase(
+          this.logger,
+          'completed',
+          5,
+          'Emit containers and subsystems',
+          `Files emitted=${output.size - containersOutputStart}.`,
+        );
 
+        logJsonTreePhase(
+          this.logger,
+          'started',
+          6,
+          'Emit SPF and driver calibration',
+          `SPF calibration groups=${entities.calibrationData?.length ?? 0}, tag groups=${entities.tagData?.length ?? 0}, driver calibration groups=${entities.driverCalibrationData?.length ?? 0}.`,
+        );
+        const spfCalibrationOutputStart = output.size;
+        logJsonTreeGroup(
+          this.logger,
+          'started',
+          'SPF calibration',
+          `Calibration groups=${entities.calibrationData?.length ?? 0}, tag groups=${entities.tagData?.length ?? 0}.`,
+        );
         this.writeSpfCalibration(output, entities, namedSubgraphs, debug);
+        logJsonTreeGroup(
+          this.logger,
+          'completed',
+          'SPF calibration',
+          `Files emitted=${output.size - spfCalibrationOutputStart}.`,
+        );
+        const driverCalibrationOutputStart = output.size;
+        logJsonTreeGroup(
+          this.logger,
+          'started',
+          'driver calibration',
+          `Calibration groups=${entities.driverCalibrationData?.length ?? 0}.`,
+        );
         this.writeDriverCalibration(output, entities, debug);
+        logJsonTreeGroup(
+          this.logger,
+          'completed',
+          'driver calibration',
+          `Files emitted=${output.size - driverCalibrationOutputStart}.`,
+        );
+        logJsonTreePhase(
+          this.logger,
+          'completed',
+          6,
+          'Emit SPF and driver calibration',
+          `Files emitted=${output.size - spfCalibrationOutputStart}.`,
+        );
 
+        logJsonTreePhase(
+          this.logger,
+          'started',
+          7,
+          'Route cross-subgraph links',
+          `Usecases=${usecases.length}.`,
+        );
+        const crossSubgraphLinksOutputStart = output.size;
+        logJsonTreeGroup(
+          this.logger,
+          'started',
+          'cross-subgraph links',
+          'Validating declared pairs and routing link files.',
+        );
         for (const usecase of usecases) {
           const subgraphSet = new Set(usecase.subgraphIds);
           for (const pair of usecase.subgraphPairs) {
@@ -1279,12 +1905,14 @@ export class JsonTreeWriter {
           subgraphNames,
           usecases,
           usecaseNames,
+          subgraphIdByInstanceId,
         );
         for (const [name, value] of routedLinks.pairs) {
           setOutputFile(
             output,
             'graphData/subgraphPairs/' + name + '.json',
             json(value),
+            this.logger,
           );
         }
         setOutputFile(
@@ -1294,8 +1922,31 @@ export class JsonTreeWriter {
             dataLinks: routedLinks.interDataLinks,
             ControlLinks: routedLinks.interControlLinks,
           }),
+          this.logger,
+        );
+        logJsonTreeGroup(
+          this.logger,
+          'completed',
+          'cross-subgraph links',
+          `Pair files=${routedLinks.pairs.size}, inter-usecase data links=${routedLinks.interDataLinks.length}, inter-usecase control links=${routedLinks.interControlLinks.length}, files emitted=${output.size - crossSubgraphLinksOutputStart}.`,
+        );
+        logJsonTreePhase(
+          this.logger,
+          'completed',
+          7,
+          'Route cross-subgraph links',
+          `Pair files=${routedLinks.pairs.size}, inter-usecase data links=${routedLinks.interDataLinks.length}, inter-usecase control links=${routedLinks.interControlLinks.length}.`,
         );
 
+        logJsonTreePhase(
+          this.logger,
+          'started',
+          8,
+          'Emit the ACDB header and debug configuration',
+          `Debug configuration enabled=${debug}.`,
+        );
+        const headerOutputStart = output.size;
+        logJsonTreeGroup(this.logger, 'started', 'ACDB header', 'Items=1.');
         const header = entities.headerMetadata;
         setOutputFile(
           output,
@@ -1322,6 +1973,13 @@ export class JsonTreeWriter {
               }),
             },
           }),
+          this.logger,
+        );
+        logJsonTreeGroup(
+          this.logger,
+          'completed',
+          'ACDB header',
+          `Files emitted=${output.size - headerOutputStart}.`,
         );
         if (debug) {
           const persistParamIds = [
@@ -1356,6 +2014,13 @@ export class JsonTreeWriter {
               ),
             ),
           ];
+          const debugConfigurationOutputStart = output.size;
+          logJsonTreeGroup(
+            this.logger,
+            'started',
+            'debug configuration',
+            'Items=1.',
+          );
           setOutputFile(
             output,
             'graphData/configuration/autogen_config.json',
@@ -1364,8 +2029,22 @@ export class JsonTreeWriter {
               persistParamIds,
               hwAccelInfo: {subgraphInfo: []},
             }),
+            this.logger,
+          );
+          logJsonTreeGroup(
+            this.logger,
+            'completed',
+            'debug configuration',
+            `Files emitted=${output.size - debugConfigurationOutputStart}.`,
           );
         }
+        logJsonTreePhase(
+          this.logger,
+          'completed',
+          8,
+          'Emit the ACDB header and debug configuration',
+          `Files emitted=${output.size - headerOutputStart}; debug configuration enabled=${debug}.`,
+        );
 
         return output;
       },
@@ -1456,6 +2135,7 @@ export class JsonTreeWriter {
                 parameter.payload,
                 parameterDefinition.paramStructure,
                 debug,
+                true,
               );
             }
           }
@@ -1543,28 +2223,15 @@ export class JsonTreeWriter {
             'moduleDefinition',
             {instanceId: instanceId, subgraphId: subgraphId},
             () => {
-              const moduleId = namedSubgraphs
+              const module = namedSubgraphs
                 .get(subgraphId)
-                ?.modules.get(instanceId)?.moduleId;
-              if (moduleId === undefined) {
+                ?.modules.get(instanceId);
+              if (!module) {
                 throw new Error(
                   `Module instance ${hex(instanceId)} has no resolved definition.`,
                 );
               }
-              const definition = (entities.spfModuleDefinitions ?? []).find(
-                item => {
-                  return traceDebugFunction(
-                    'callback@1087:9',
-                    {item: item},
-                    () => item.naturalId === moduleId,
-                  );
-                },
-              );
-              if (!definition)
-                throw new Error(
-                  `Module definition ${hex(moduleId)} is missing.`,
-                );
-              return definition;
+              return module.definition;
             },
           );
         };
@@ -1602,6 +2269,9 @@ export class JsonTreeWriter {
                 module.naturalId,
                 subgraph.naturalId,
               );
+              const processorNaturalId = namedSubgraph.modules.get(
+                module.naturalId,
+              )?.processorNaturalId;
               for (const parameter of sourceOrdered(module.parameters, item => {
                 return traceDebugFunction(
                   'callback@1120:13',
@@ -1618,7 +2288,14 @@ export class JsonTreeWriter {
                 });
                 if (!parameterDefinition) {
                   throw new Error(
-                    `Calibration parameter ${hex(parameter.naturalId)} has no definition in module ${hex(definition.naturalId)}.`,
+                    'Calibration parameter ' +
+                      hex(parameter.naturalId) +
+                      ' has no definition in module ' +
+                      hex(definition.naturalId) +
+                      (processorNaturalId !== undefined
+                        ? ' for processor ' + hex(processorNaturalId)
+                        : '') +
+                      '.',
                   );
                 }
                 const name =
@@ -1631,6 +2308,7 @@ export class JsonTreeWriter {
                   parameter.payload,
                   parameterDefinition?.elementsStructure,
                   debug,
+                  true,
                 );
               }
               file.calibration.push({ckv, params});
@@ -1703,6 +2381,9 @@ export class JsonTreeWriter {
                 module.naturalId,
                 tag.subgraphNaturalId,
               );
+              const processorNaturalId = namedSubgraphs
+                .get(tag.subgraphNaturalId)
+                ?.modules.get(module.naturalId)?.processorNaturalId;
               for (const parameter of module.parameters) {
                 const parameterDefinition = definition.params.find(item => {
                   return traceDebugFunction(
@@ -1713,7 +2394,14 @@ export class JsonTreeWriter {
                 });
                 if (!parameterDefinition) {
                   throw new Error(
-                    `Tag parameter ${hex(parameter.naturalId)} has no definition in module ${hex(definition.naturalId)}.`,
+                    'Tag parameter ' +
+                      hex(parameter.naturalId) +
+                      ' has no definition in module ' +
+                      hex(definition.naturalId) +
+                      (processorNaturalId !== undefined
+                        ? ' for processor ' + hex(processorNaturalId)
+                        : '') +
+                      '.',
                   );
                 }
                 const name =
@@ -1726,6 +2414,7 @@ export class JsonTreeWriter {
                   parameter.payload,
                   parameterDefinition?.elementsStructure,
                   debug,
+                  true,
                 );
               }
               groups.tkvs.push({tkv: tkvName, params});
@@ -1797,6 +2486,7 @@ export class JsonTreeWriter {
             output,
             `SPFCalibration/${subgraph.name}/${fileName(file.name)}.json`,
             json(content),
+            this.logger,
           );
         }
       },
@@ -1895,6 +2585,7 @@ export class JsonTreeWriter {
                 parameter.payload,
                 parameterDefinition.paramStructure,
                 debug,
+                true,
               );
             }
             outputGroup.instances.push({
@@ -1926,6 +2617,7 @@ export class JsonTreeWriter {
             output,
             `driverCalibration/${fileName(group.name)}.json`,
             json({module: group.name, moduleId: hex(moduleId), instances}),
+            this.logger,
           );
         }
       },
@@ -1965,6 +2657,7 @@ function endpoint(
   localSubgraphId: number | undefined,
   control = false,
   fallbackSubgraphId?: number,
+  subgraphIdByInstanceId?: ReadonlyMap<number, number>,
 ): JsonRecord {
   return traceDebugFunction(
     'endpoint',
@@ -1977,10 +2670,15 @@ function endpoint(
       localSubgraphId: localSubgraphId,
       control: control,
       fallbackSubgraphId: fallbackSubgraphId,
+      subgraphIdByInstanceId: subgraphIdByInstanceId,
     },
     () => {
       const ownerId =
-        findSubgraphForInstance(subgraphs, instanceId) ?? fallbackSubgraphId;
+        subgraphIdByInstanceId?.get(instanceId) ??
+        (subgraphIdByInstanceId
+          ? undefined
+          : findSubgraphForInstance(subgraphs, instanceId)) ??
+        fallbackSubgraphId;
       const owner =
         ownerId === undefined ? undefined : namedSubgraphs.get(ownerId);
       const module = owner?.modules.get(instanceId);
@@ -2004,6 +2702,7 @@ function routeCrossSubgraphLinks(
   subgraphNames: ReadonlyMap<number, string>,
   usecases: NonNullable<DownloadEntities['usecaseData']>,
   usecaseNames: ReadonlyMap<number, string>,
+  subgraphIdByInstanceId: ReadonlyMap<number, number>,
 ): {
   pairs: Map<string, {dataLinks: JsonRecord[]; ControlLinks: JsonRecord[]}>;
   interDataLinks: JsonRecord[];
@@ -2017,6 +2716,7 @@ function routeCrossSubgraphLinks(
       subgraphNames: subgraphNames,
       usecases: usecases,
       usecaseNames: usecaseNames,
+      subgraphIdByInstanceId: subgraphIdByInstanceId,
     },
     () => {
       type OrderedOccurrence = {
@@ -2035,6 +2735,17 @@ function routeCrossSubgraphLinks(
       const orderedInterDataLinks: OrderedOccurrence[] = [];
       const orderedInterControlLinks: OrderedOccurrence[] = [];
       let sequence = 0;
+      const usecasesBySubgraphId = new Map<
+        number,
+        NonNullable<DownloadEntities['usecaseData']>
+      >();
+      for (const usecase of usecases) {
+        for (const subgraphId of usecase.subgraphIds) {
+          const memberships = usecasesBySubgraphId.get(subgraphId) ?? [];
+          memberships.push(usecase);
+          usecasesBySubgraphId.set(subgraphId, memberships);
+        }
+      }
       const makeOccurrence = (
         usecaseOrder: number,
         linkOrder: number | undefined,
@@ -2081,12 +2792,10 @@ function routeCrossSubgraphLinks(
             ),
         );
       const memberships = (id: number) =>
-        traceDebugFunction('memberships', {id}, () =>
-          usecases.filter(item =>
-            traceDebugFunction('memberships.includes', {item, id}, () =>
-              item.subgraphIds.includes(id),
-            ),
-          ),
+        traceDebugFunction(
+          'memberships',
+          {id},
+          () => usecasesBySubgraphId.get(id) ?? [],
         );
       const pairValue = (srcId: number, dstId: number) => {
         return traceDebugFunction(
@@ -2135,6 +2844,7 @@ function routeCrossSubgraphLinks(
               ownerId,
               control,
               ownerId,
+              subgraphIdByInstanceId,
             );
             const {subgraph: _scope, ...local} = value;
             return local;
@@ -2159,8 +2869,7 @@ function routeCrossSubgraphLinks(
           },
           () => {
             const ownerId =
-              findSubgraphForInstance(subgraphs, instanceId) ??
-              fallbackSubgraphId;
+              subgraphIdByInstanceId.get(instanceId) ?? fallbackSubgraphId;
             const ownerName =
               ownerId === undefined ? undefined : subgraphNames.get(ownerId);
             const value = endpoint(
@@ -2172,6 +2881,7 @@ function routeCrossSubgraphLinks(
               undefined,
               control,
               fallbackSubgraphId,
+              subgraphIdByInstanceId,
             );
             return ownerName ? {subgraph: ownerName, ...value} : value;
           },
@@ -2207,11 +2917,10 @@ function routeCrossSubgraphLinks(
           },
           () => {
             const srcId =
-              sourceSubgraphId ??
-              findSubgraphForInstance(subgraphs, sourceInstanceId);
+              sourceSubgraphId ?? subgraphIdByInstanceId.get(sourceInstanceId);
             const dstId =
               destinationSubgraphId ??
-              findSubgraphForInstance(subgraphs, destinationInstanceId);
+              subgraphIdByInstanceId.get(destinationInstanceId);
             if (srcId === undefined || dstId === undefined) {
               throw new Error(
                 `Cross-subgraph link ${hex(sourceInstanceId)} -> ${hex(destinationInstanceId)} has an unresolved subgraph owner.`,
@@ -2221,12 +2930,26 @@ function routeCrossSubgraphLinks(
             const srcUsecases = memberships(srcId);
             const dstUsecases = memberships(dstId);
             if (!srcUsecases.length || !dstUsecases.length) {
+              const missingSubgraphs = [
+                ...(srcUsecases.length === 0
+                  ? [
+                      `source subgraph '${subgraphNames.get(srcId) ?? hex(srcId)}' (${hex(srcId)})`,
+                    ]
+                  : []),
+                ...(dstUsecases.length === 0
+                  ? [
+                      `destination subgraph '${subgraphNames.get(dstId) ?? hex(dstId)}' (${hex(dstId)})`,
+                    ]
+                  : []),
+              ];
               throw new Error(
                 'Cross-subgraph link ' +
                   hex(sourceInstanceId) +
                   ' -> ' +
                   hex(destinationInstanceId) +
-                  ' has no usecase membership.',
+                  ' has no usecase membership for ' +
+                  missingSubgraphs.join(' and ') +
+                  '.',
               );
             }
             if (!isInterUsecase) {
@@ -2379,6 +3102,11 @@ function routeCrossSubgraphLinks(
             () => item.sourceEncounterOrder,
           );
         })) {
+          const sourceOwnerId =
+            link.sourceSubgraphNaturalId ??
+            subgraphIdByInstanceId.get(link.sourceInstanceNaturalId) ??
+            subgraph.naturalId;
+          if (sourceOwnerId !== subgraph.naturalId) continue;
           const isECLink = isEcDataLink(
             entities,
             link.sourceInstanceNaturalId,
@@ -2393,7 +3121,7 @@ function routeCrossSubgraphLinks(
             link.destinationPortNaturalId,
             false,
             link.isInterGraph,
-            link.sourceSubgraphNaturalId ?? subgraph.naturalId,
+            sourceOwnerId,
             link.destinationSubgraphNaturalId,
             {},
             isECLink,
@@ -2407,6 +3135,11 @@ function routeCrossSubgraphLinks(
             () => item.sourceEncounterOrder,
           );
         })) {
+          const sourceOwnerId =
+            link.sourceSubgraphNaturalId ??
+            subgraphIdByInstanceId.get(link.peer1InstanceNaturalId) ??
+            subgraph.naturalId;
+          if (sourceOwnerId !== subgraph.naturalId) continue;
           route(
             link.peer1InstanceNaturalId,
             link.peer1PortNaturalId,
@@ -2414,7 +3147,7 @@ function routeCrossSubgraphLinks(
             link.peer2PortNaturalId,
             true,
             link.isInterGraph,
-            link.sourceSubgraphNaturalId ?? subgraph.naturalId,
+            sourceOwnerId,
             link.destinationSubgraphNaturalId,
             link.heapId === undefined ? {} : {heapId: String(link.heapId)},
             false,
@@ -2512,13 +3245,6 @@ export class JsonTreeEntityBuilder {
       const subgraphIds = new Map<string, number>();
       const subgraphModels: JsonRecord[] = [];
       const moduleReferences = new Map<string, JsonRecord>();
-      const moduleDefinitionById = new Map<number, JsonRecord>();
-      for (const definition of spfDefinitions) {
-        moduleDefinitionById.set(
-          naturalId(definition['id'], 'SPF module definition id'),
-          definition,
-        );
-      }
       const usedUiModuleIds = new Set<number>();
 
       for (const [, document] of subgraphFiles) {
@@ -2573,11 +3299,19 @@ export class JsonTreeEntityBuilder {
             uiModules,
             usedUiModuleIds,
           );
-          const definition = moduleDefinitionById.get(definitionId);
-          if (!definition)
-            throw new Error(
-              `Module '${instanceName}' refers to missing SPF definition ${hex(definitionId)}.`,
-            );
+          const processorNaturalId =
+            moduleRow['processorId'] === undefined
+              ? undefined
+              : naturalId(
+                  moduleRow['processorId'],
+                  `Module '${instanceName}' processorId`,
+                );
+          const definition = resolveJsonSpfModuleDefinition(
+            spfDefinitions,
+            definitionId,
+            processorNaturalId,
+            `Module '${instanceName}'`,
+          );
           const uiModule = uiModules.find(item => {
             return traceDebugFunction('callback@1863:41', {item: item}, () => {
               const itemDefinition = naturalId(
@@ -2636,6 +3370,7 @@ export class JsonTreeEntityBuilder {
           const moduleModel: JsonRecord = {
             instanceNaturalId,
             moduleNaturalId: definitionId,
+            ...(processorNaturalId !== undefined ? {processorNaturalId} : {}),
             containerNaturalId: containerId,
             maxInputPorts: inputCount,
             maxOutputPorts: outputCount,
@@ -2647,6 +3382,7 @@ export class JsonTreeEntityBuilder {
             subgraphId: id,
             instanceNaturalId,
             definitionId,
+            ...(processorNaturalId !== undefined ? {processorNaturalId} : {}),
             definition,
             moduleModel,
           });
@@ -3704,17 +4440,16 @@ export class JsonTreeEntityBuilder {
               `Calibration file '${file}' identity does not match its subgraph module.`,
             );
           }
-          const definition = moduleDefinitions.find(item => {
-            return traceDebugFunction(
-              'callback@2696:9',
-              {item: item},
-              () => naturalId(item['id'], 'SPF module id') === definitionId,
-            );
-          });
-          if (!definition)
-            throw new Error(
-              `Calibration file '${file}' module definition is missing.`,
-            );
+          const processorNaturalId =
+            typeof reference['processorNaturalId'] === 'number'
+              ? reference['processorNaturalId']
+              : undefined;
+          const definition = resolveJsonSpfModuleDefinition(
+            moduleDefinitions,
+            definitionId,
+            processorNaturalId,
+            `Calibration file '${file}'`,
+          );
           const calibration = records(
             document['calibration'] ?? [],
             `Calibration file '${file}' calibration`,
@@ -3753,6 +4488,7 @@ export class JsonTreeEntityBuilder {
                         value,
                         JSON.stringify(parameter['elements'] ?? []),
                         `Calibration parameter '${name}'`,
+                        true,
                       ),
                     };
                   },
@@ -3919,6 +4655,7 @@ export class JsonTreeEntityBuilder {
                           value,
                           JSON.stringify(parameter['elements'] ?? []),
                           `Tag parameter '${name}'`,
+                          true,
                         ),
                       };
                     },
@@ -4012,6 +4749,7 @@ export class JsonTreeEntityBuilder {
                         value,
                         JSON.stringify(parameter['elements'] ?? []),
                         `Driver parameter '${name}'`,
+                        true,
                       ),
                     };
                   },
@@ -4114,6 +4852,7 @@ export class JsonTreeEntityBuilder {
                         value,
                         JSON.stringify(parameter['elements'] ?? []),
                         `VCPM parameter '${parameterName}'`,
+                        true,
                       ),
                       pidType: String(parameter['pidType'] ?? ''),
                     };

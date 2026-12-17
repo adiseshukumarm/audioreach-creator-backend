@@ -1,7 +1,7 @@
 # ACDB Converter JSON Output Format: Requirements
 
-**Date:** 2026-10-07
-**Status:** Approved — includes the AWSP-compatible workspace JSON document contract
+**Date:** 2026-12-16
+**Status:** Approved — includes the AWSP-compatible workspace JSON document and calibration hexadecimal contracts
 
 ## 1. Purpose and scope
 
@@ -12,7 +12,7 @@ and other tree data must be generated from authoritative logical data. The
 `workspace/` documents intentionally use the existing AWSP JSON entry format.
 
 This document defines the output paths, JSON fields, types, relationships,
-ordering, serialization, production/debug differences, and deliberate
+ordering, serialization, production/retain-IDs differences, and deliberate
 omissions. It does not prescribe how an input source stores, names, links, or
 parses graph and calibration data. The three workspace documents are the
 exception: their contents must match the AWSP JSON files so they can be
@@ -57,7 +57,7 @@ serializer settings.
 |---|---|
 | Output root | The directory containing `graphData/`, `SPFCalibration/`, `driverCalibration/`, `workspace/`, and `acdb_header.json`. |
 | Production mode | The default output mode with selected traceability IDs and generated configuration omitted. |
-| Debug mode | The opt-in output mode that retains the documented traceability IDs, payload encoding metadata, and generated configuration. |
+| Retain-IDs mode | The opt-in output mode selected with `--retain-ids`; it retains the documented traceability IDs, payload encoding metadata, and generated configuration. |
 | Readable name | The canonical, filesystem-safe name used for navigation, filenames, and cross-file joins. |
 | Module type | A reusable module definition identified by `moduleId`. |
 | Module instance | One occurrence of a module type in a subgraph, identified internally by its instance ID and emitted primarily by readable `name`. |
@@ -65,7 +65,7 @@ serializer settings.
 | Subgraph | A reusable topology containing module instances, local wiring, properties, and optional inline VCPM configuration. |
 | Subgraph pair | A directed pair of different subgraphs connected by one or more usecase-level data/control links within a usecase. |
 | Inter-usecase link | A usecase-level link whose source or destination subgraph is not listed by the enclosing usecase. |
-| Simplified payload | An ordered object tree containing scalar values, debug encoded-value objects, string arrays, nested objects, or arrays of nested objects. |
+| Simplified payload | An ordered object tree containing scalar values, retain-IDs encoded-value objects, string arrays, nested objects, or arrays of nested objects. |
 | Source encounter order | The stable order supplied by the alternative producer for logically ordered entities and records. It replaces any assumption about a particular source format. |
 
 ## 3. Output tree
@@ -83,7 +83,7 @@ and conditional rules in the table.
 | `graphData/interUsecaseLinks.json` | Exactly one | Aggregate inter-usecase link occurrences; may contain empty arrays |
 | `graphData/containers/<container>.json` | One per unique container | Container name and simplified properties |
 | `graphData/subsystems/<subsystem>.json` | One per subsystem | Subsystem identity and children |
-| `graphData/configuration/autogen_config.json` | Debug only | Global properties, persistent parameter IDs, and hardware-acceleration metadata |
+| `graphData/configuration/autogen_config.json` | Retain-IDs only | Global properties, persistent parameter IDs, and hardware-acceleration metadata |
 | `SPFCalibration/<subgraph>/<module>.json` | One per calibration or CalView-owned module instance | CKV, tag, and optional CalView data |
 | `driverCalibration/<module>.json` | One per driver module type with driver data | Driver KV instances and payloads |
 | `workspace/definitions.json` | Exactly one | Existing AWSP definitions document |
@@ -132,16 +132,17 @@ The producer must select production mode when no explicit mode is supplied.
 The mode may be selected through a CLI flag, API argument, or equivalent
 configuration, but the resulting JSON contract must be identical.
 
-### FR-MODE-02: Debug mode is explicit
+### FR-MODE-02: Retain-IDs mode is explicit
 
-Debug output must be opt-in. Repeated selection of debug mode must be
-idempotent.
+Retain-IDs output must be opt-in through `--retain-ids`. Repeated selection
+of retain-IDs mode must be idempotent.
 
 ### FR-MODE-03: Mode-independent topology
 
-Production and debug mode must use the same logical names, paths, filenames,
-array order, connection routing, and structural relationships. Mode selection
-may change only the fields and payload projection explicitly listed below.
+Production and retain-IDs modes must use the same logical names, paths,
+filenames, array order, connection routing, and structural relationships. Mode
+selection may change only the fields and payload projection explicitly listed
+below.
 
 ### FR-MODE-04: Production identity reduction
 
@@ -161,10 +162,10 @@ Production must retain readable names, connection port values, driver-data
 module IDs, module-definition IDs, container IDs, key/property IDs, and all
 other fields not explicitly excluded.
 
-### FR-MODE-05: Debug identity retention
+### FR-MODE-05: Retain-IDs identity retention
 
-Debug must retain the fields listed as debug-only in FR-MODE-04's inverse
-contract:
+Retain-IDs mode must retain the fields listed as retain-IDs-only in
+FR-MODE-04's inverse contract:
 
 - subgraph `id` and module `moduleId`;
 - hardware-acceleration subgraph IDs, module instance IDs, and parameter IDs;
@@ -172,13 +173,14 @@ contract:
 - inline VCPM `moduleId`; and
 - subsystem `id`.
 
-Debug must also emit `graphData/configuration/autogen_config.json`.
+Retain-IDs mode must also emit
+`graphData/configuration/autogen_config.json`.
 
 ### FR-MODE-06: No mode-specific file paths
 
-Production and debug must use identical paths and filenames. A producer may
-choose a different default output directory for debug mode, but an explicitly
-provided output directory must not be renamed.
+Production and retain-IDs modes must use identical paths and filenames. A
+producer may choose a different default output directory for retain-IDs mode,
+but an explicitly provided output directory must not be renamed.
 
 ## 5. Naming and identity
 
@@ -227,8 +229,9 @@ one file.
 ### FR-NAME-06: Name and ID retention
 
 Canonical IDs must not be rewritten. They may be omitted only where the
-production/debug rules explicitly require omission. Readable names are the
-normal navigation keys; debug IDs provide optional traceability.
+production/retain-IDs rules explicitly require omission. Readable names are the
+normal navigation keys; retain-IDs output includes IDs for optional
+traceability.
 
 ## 6. Graph data
 
@@ -252,6 +255,10 @@ Each `graphData/usecases/<name>.json` must contain these fields in this order:
 `subgraphs` must be a string array in source encounter order. Each string must
 equal the corresponding shared subgraph filename stem.
 
+`GKV` must be the empty string when a source usecase has no graph key/value
+entries. Such a usecase must still be emitted when it contains subgraph
+membership or pair data, since that membership is needed to route links.
+
 ### FR-USE-02: Usecase omissions
 
 Usecase JSON must not contain `ref`, `createMethod`, `PL`, source-specific
@@ -269,12 +276,12 @@ different pairs.
 ### FR-SG-01: Subgraph shape
 
 Each `graphData/subgraphs/<name>.json` must contain the following fields in this
-order, with `id` present only in debug mode:
+order, with `id` present only in retain-IDs mode:
 
 ```json
 {
   "name": "<subgraph name>",
-  "id": "<debug-only subgraph id>",
+  "id": "<retain-IDs-only subgraph id>",
   "modules": [],
   "dataLinks": [],
   "ControlLinks": [],
@@ -289,7 +296,8 @@ When VCPM configuration exists, `vcpmConfig` must be appended after
 ### FR-SG-02: Module-instance shape
 
 Each `modules[]` item must contain `name`. It may contain `containerId`,
-`inPortCount`, and `outPortCount`. It contains `moduleId` only in debug mode.
+`inPortCount`, and `outPortCount`. It contains `moduleId` only in retain-IDs
+mode.
 
 ```json
 {
@@ -337,7 +345,8 @@ may additionally contain `isECLink: boolean`.
 ### FR-LINK-03: Control-link shape
 
 Control links must contain `src`, `dst`, and `properties`. `properties` is an
-ordered object of simplified payloads and follows production/debug projection.
+ordered object of simplified payloads and follows production/retain-IDs
+projection.
 
 ### 6.4 Subgraph-pair and aggregate files
 
@@ -418,8 +427,8 @@ An ordinary `SPFCalibration/<subgraph>/<module>.json` file must contain:
 ```json
 {
   "name": "<module instance name>",
-  "moduleId": "<debug-only module type id>",
-  "moduleInstanceId": "<debug-only instance id>",
+  "moduleId": "<retain-IDs-only module type id>",
+  "moduleInstanceId": "<retain-IDs-only instance id>",
   "calibration": [
     { "ckv": "<CKV>", "params": {} }
   ],
@@ -428,9 +437,9 @@ An ordinary `SPFCalibration/<subgraph>/<module>.json` file must contain:
 }
 ```
 
-`moduleId` and `moduleInstanceId` are present only in debug mode. `calibration`
-and `tags` are present for ordinary files even when their arrays/object are
-empty. `calViewUIData` is optional.
+`moduleId` and `moduleInstanceId` are present only in retain-IDs mode.
+`calibration` and `tags` are present for ordinary files even when their
+arrays/object are empty. `calViewUIData` is optional.
 
 ### FR-CAL-02: Calibration ordering
 
@@ -487,8 +496,8 @@ document; that document is not rewritten to remove duplicate source content.
 
 When a module instance has CalView data but no calibration or tag data, the
 producer must create its normal module-instance file containing `name`,
-debug-only identity fields, and `calViewUIData`. Empty `calibration` and `tags`
-fields must be omitted from that UI-only file.
+retain-IDs-only identity fields, and `calViewUIData`. Empty `calibration` and
+`tags` fields must be omitted from that UI-only file.
 
 ### FR-CALVIEW-04: CalView failures
 
@@ -511,7 +520,7 @@ Each driver data file must contain:
 }
 ```
 
-Driver `moduleId` is retained in both production and debug modes. Driver
+Driver `moduleId` is retained in both production and retain-IDs modes. Driver
 instances preserve source encounter order.
 
 ## 8. Simplified payload requirements
@@ -523,16 +532,16 @@ A `SimplifiedPayload` must be an ordered object whose values are one of:
 | JSON type | Meaning |
 |---|---|
 | string | Scalar value |
-| debug encoded-value object | `{ "value": string, "hex"?: string, "valueName"?: string }` |
+| retain-IDs encoded-value object | `{ "value": string, "hex"?: string, "valueName"?: string }` |
 | string array | Ordered array value |
 | object | Nested struct payload |
 | object array | Ordered array of struct payloads |
 
-### FR-PAYLOAD-02: Debug encoded values
+### FR-PAYLOAD-02: Retain-IDs encoded values
 
-In debug mode, a scalar with encoded metadata must be emitted as an object
+In retain-IDs mode, a scalar with encoded metadata must be emitted as an object
 containing `value` and any present `hex` and/or `valueName` fields. No encoded
-metadata may be silently discarded in debug mode.
+metadata may be silently discarded in retain-IDs mode.
 
 ### FR-PAYLOAD-03: Production encoded values
 
@@ -554,6 +563,34 @@ arrays must remain `[]`.
 
 `payloadId` and `dataType` must never appear in emitted simplified payloads.
 All payload lookup and dereference work must be complete before serialization.
+
+### FR-PAYLOAD-07: Calibration parameter values use encoded hexadecimal
+
+For calibration parameter payloads in SPF `calibration[]` records, tag
+`tkvs[]` records, driver calibration instances, and inline VCPM calibration,
+each scalar element's `value` must be its encoded hexadecimal value. This rule
+applies recursively inside structs and arrays and in both production and
+retain-IDs modes. Values use a `0x` prefix, uppercase hexadecimal digits, and
+the encoded element width. These calibration payloads override the scalar
+projection rules in FR-PAYLOAD-02 and FR-PAYLOAD-03; other payload domains keep
+those rules unchanged.
+
+In retain-IDs mode, a readable `valueName` remains optional metadata when the
+definition resolves one. The `value` already carries the encoded hexadecimal,
+so a duplicate `hex` field must not be emitted for these calibration values.
+If encoded bits cannot be resolved for a required calibration element,
+conversion must fail with a contextual error rather than fall back to a
+decimal/plain value.
+
+### FR-PAYLOAD-08: Reverse decoding of calibration hexadecimal values
+
+Reverse conversion must decode calibration hexadecimal `value` strings using
+the matching parameter element definition and preserve their encoded values in
+the reconstructed payload. It must continue to accept decimal/plain scalar
+values and retain-IDs encoded-value objects produced under the previous JSON
+contract. When a legacy encoded-value object contains `hex`, reverse conversion
+must use that field to preserve the encoded bits; when it is absent, the
+existing semantic `value` is used.
 
 ## 9. AWSP workspace definitions document
 
@@ -599,9 +636,9 @@ conversion uses it as the AWSP archive's `definitions.json` entry.
 
 `persistParamIds` must not appear in `acdb_header.json`.
 
-### FR-CONFIG-02: Debug generated configuration
+### FR-CONFIG-02: Retain-IDs generated configuration
 
-Debug `graphData/configuration/autogen_config.json` must contain:
+Retain-IDs mode's `graphData/configuration/autogen_config.json` must contain:
 
 ```json
 {
@@ -618,9 +655,9 @@ Production must not emit this file.
 ### FR-CONFIG-03: Hardware-acceleration shape
 
 `hwAccelInfo.subgraphInfo[]` entries must contain `name`, `memType`, and
-`modules[]`; debug additionally contains `id`. Each module contains `name`
-and `params[]`; debug additionally contains `iid`. Each parameter contains
-`name`; debug additionally contains `id`.
+`modules[]`; retain-IDs mode additionally contains `id`. Each module contains
+`name` and `params[]`; retain-IDs mode additionally contains `iid`. Each
+parameter contains `name`; retain-IDs mode additionally contains `id`.
 
 Unknown module instances must use `InvalidIId_<IId>` as their readable name.
 Unknown subgraphs may retain their canonical raw ID as `name`. Unknown
@@ -637,7 +674,7 @@ represented by module `containerId` values.
 ### FR-MISC-02: Subsystem files
 
 Each subsystem file must contain `name` and `children`. It may contain
-`filteredKeys`, and it contains `id` only in debug mode. Each child must be
+`filteredKeys`, and it contains `id` only in retain-IDs mode. Each child must be
 `{ "name": string, "type": "SUBGRAPH" | "SUBSYSTEM" }`.
 
 The following fields must never be serialized in a subsystem file:
@@ -694,8 +731,8 @@ the tree-generated pretty-printing rule.
 ### FR-DET-05: Repeatability
 
 Repeated production conversions of the same logical input must be byte
-identical. Repeated debug conversions of the same logical input must also be
-byte identical.
+identical. Repeated retain-IDs conversions of the same logical input must also
+be byte identical.
 
 ## 13. Validation and failure behavior
 
@@ -754,9 +791,9 @@ AWSP schemas.
 exactly once in its pair or aggregate destination, except same-subgraph links,
 which remain local.
 
-**I6 — Mode parity:** Production and debug contain the same logical entities,
-relationships, values, paths, and ordering; only the documented identity and
-payload projection differences are allowed.
+**I6 — Mode parity:** Production and retain-IDs contain the same logical
+entities, relationships, values, paths, and ordering; only the documented
+identity and payload projection differences are allowed.
 
 **I7 — Determinism:** The same logical input and mode always produce the same
 bytes.
@@ -823,7 +860,8 @@ choices as long as the resulting files satisfy these requirements.
 
 An alternative producer is conformant only when all of the following are true:
 
-- [ ] Production is the default and debug is explicitly selectable.
+- [ ] Production is the default and retain-IDs is explicitly selectable with
+      `--retain-ids`.
 - [ ] Every required output path and conditional file rule is implemented.
 - [ ] Usecases contain names and pair descriptors, without `ref`, `PL`, or
       `createMethod`.
@@ -832,7 +870,7 @@ An alternative producer is conformant only when all of the following are true:
 - [ ] Module-instance names use source encounter order and are consistent across
       every output domain.
 - [ ] Calibration, merged tags, driver data, and CalView ownership are correct.
-- [ ] Production/debug identity and payload differences are exact.
+- [ ] Production/retain-IDs identity and payload differences are exact.
 - [ ] The workspace subtree contains only the three AWSP JSON documents, which
       pass through byte-for-byte and are not split into per-definition or
       per-configuration files.

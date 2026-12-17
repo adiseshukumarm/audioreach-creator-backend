@@ -1,12 +1,13 @@
 # JSON Tree Mapper: Low-Level Design
 
-**Status:** Implementation reference
+**Status:** Implemented approved calibration-hex design update
 
 This document explains how `JsonTreeWriter` turns `DownloadEntities` into the
 JSON tree files, which collections contribute to each file, and how reverse
 conversion reads those files back into `DownloadEntities`. It describes the
-current implementation; the JSON output requirements remain the normative
-contract for paths, fields, and production/debug differences.
+current mapper and records the approved calibration-hex design update; the JSON
+output requirements remain the normative contract for paths, fields, and
+production/retain-IDs differences.
 
 Related references:
 
@@ -15,6 +16,27 @@ Related references:
 - [JSON tree guide](../json-tree-guide.md)
 - Implementation: `packages/core/src/application/file-operations/json-tree/json-tree-mapper.ts`
 - `DownloadEntities`: `packages/core/src/application/ports/persistence/query-services/bulk-read/bulk-read-query-service.ts`
+
+## Progress logging
+
+`JsonTreeWriter` uses the `Logger` port to show conversion progress:
+
+1. Each phase in section 4 has an INFO start and completion event.
+2. INFO events mark the start and completion of major output groups:
+   subgraphs, usecases, containers, subsystems, SPF calibration, driver
+   calibration, cross-subgraph links, the ACDB header, and retain-IDs
+   configuration when enabled.
+3. Each output JSON file has a VERBOSE start and completion event. The event
+   identifies its relative output path and string length without including
+   the JSON payload.
+4. Phase and group descriptions include useful input or output counts. Stable
+   event names are `json-tree.phase.started`, `json-tree.phase.completed`,
+   `json-tree.group.started`, `json-tree.group.completed`,
+   `json-tree.item.started`, and `json-tree.item.completed`.
+5. The configured CLI log level controls visibility. Progress logging does not
+   change conversion behavior. The CLI's `logVerbose` maps to Pino `trace`, so
+   set `logLevel` to `trace` to see individual file events; the default `info`
+   level shows phase and group progress.
 
 ## 1. Call flow
 
@@ -38,10 +60,12 @@ flowchart TD
     end
 ```
 
-`JsonTreeWriter.write(entities, debug)` is a pure mapper. It receives the
-already-read `DownloadEntities` object and returns `Map<string, string>` where
-each key is a relative output path and each value is JSON text. It does not
-open files, query persistence, or parse workspace JSON.
+`JsonTreeWriter.write(entities, debug)` receives the already-read
+`DownloadEntities` object and returns `Map<string, string>` where each key is a
+relative output path and each value is JSON text. Its `debug` boolean selects
+the retain-IDs JSON projection exposed by the CLI as `--retain-ids`. Its
+optional `Logger` dependency emits progress events; the writer does not open
+files, query persistence, or parse workspace JSON.
 
 `convertForward` adds these three original AWSP archive entries to the map
 after the mapper returns. Their contents are copied unchanged; they are not
@@ -102,13 +126,13 @@ to a definition to obtain a readable name, parameter structure, or port name.
 | `graphData/subgraphs/<subgraph-name>.json` | One item in `subgraphData` | `uiSubgraphs` supplies a readable name; absent names fall back to the subgraph ID. Its `modules` are joined to `spfModuleDefinitions` for module type names and port names, then to `uiModules` for aliases. `properties` are joined to SPF or driver property definitions and decoded. Local `dataLinks` and `controlLinks` are emitted here. Cross-subgraph links are routed to pair/inter-usecase files instead. Matching `vcpmCalibrationData` is joined to `vcpmModuleDefinitions` and `keyDefinitions` and emitted inline as `vcpmConfig`. |
 | `graphData/usecases/<usecase-name>.json` | One item in `usecaseData` | `uiUsecases` supplies the alias when the usecase has no direct alias. Key/value natural IDs become the `GKV` string through `keyDefinitions`. Subgraph IDs use the names selected while emitting subgraphs. Declared subgraph pairs become descriptors with relative refs to pair files. |
 | `graphData/containers/<container-id>.json` | One item in `containerData` | Each property is joined to `spfPropertyDefinitions` and decoded using the definition's element structure. The container's hex natural ID is its file stem and `name`. |
-| `graphData/subsystems/<subsystem-name>.json` | One item in `uiSubsystems` | UI subsystem children become named subgraph/subsystem references using the names resolved for those entities. `filteredKeyIds` are resolved through `keyDefinitions`. The subsystem ID is included only in debug mode. |
-| `SPFCalibration/<subgraph-name>/<module-name>.json` | `calibrationData`, grouped by subgraph and module instance | Module instances are resolved through the named subgraph/module map and `spfModuleDefinitions`. CKV key/value IDs use `keyDefinitions`; parameter IDs use the module parameter definition and payload structure. `tagDefinitions`, `tagKeys`, and `tagData` contribute named TKV groups; `taggedModules` can create a tag-only module file. Matching `uiModules.ckvs` contributes `calViewUIData`. Module and instance IDs are debug-only. |
+| `graphData/subsystems/<subsystem-name>.json` | One item in `uiSubsystems` | UI subsystem children become named subgraph/subsystem references using the names resolved for those entities. `filteredKeyIds` are resolved through `keyDefinitions`. The subsystem ID is included only in retain-IDs mode. |
+| `SPFCalibration/<subgraph-name>/<module-name>.json` | `calibrationData`, grouped by subgraph and module instance | Module instances are resolved through the named subgraph/module map and `spfModuleDefinitions`. CKV key/value IDs use `keyDefinitions`; parameter IDs use the module parameter definition and payload structure. `tagDefinitions`, `tagKeys`, and `tagData` contribute named TKV groups; `taggedModules` can create a tag-only module file. Matching `uiModules.ckvs` contributes `calViewUIData`. Module and instance IDs are retain-IDs-only. |
 | `driverCalibration/<driver-module-name>.json` | `driverCalibrationData`, grouped by driver module natural ID | `driverModuleDefinitions` supplies the module and parameter names and payload structures. Each CKV becomes an `instances[]` entry; its key/value IDs are resolved using `keyDefinitions`. |
 | `graphData/subgraphPairs/<source>-PAIRD-<destination>.json` | Cross-subgraph links from `subgraphData` | `usecaseData` provides subgraph membership and declared directed pairs. Only links belonging to a declared same-usecase pair are routed here. Endpoints use subgraph/module/port names resolved from `subgraphData` and `spfModuleDefinitions`. Data and control links are kept in separate arrays. |
 | `graphData/interUsecaseLinks.json` | Cross-subgraph links from `subgraphData` marked inter-usecase | Usecase memberships in `usecaseData` determine source and destination usecases. Endpoints include the resolved owning subgraph. The file is emitted even when both link arrays are empty. |
 | `acdb_header.json` | `headerMetadata` | Emits OEM info, ACDB version fields, and codec IDs/versions. Numeric header fields are serialized as strings. |
-| `graphData/configuration/autogen_config.json` | `spfModuleDefinitions` | Emitted only in `--debug` mode. Its `persistParamIds` are the hex IDs of parameters marked persistent in module definitions. It is generated metadata, not a copy of `configurationData`. |
+| `graphData/configuration/autogen_config.json` | `spfModuleDefinitions` | Emitted only in `--retain-ids` mode. Its `persistParamIds` are the hex IDs of parameters marked persistent in module definitions. It is generated metadata, not a copy of `configurationData`. |
 
 The number of files in the first six rows depends on the input data. For
 example, no driver calibration groups means no `driverCalibration` files; a
@@ -121,7 +145,8 @@ The writer runs these phases in order:
 
 1. **Prepare ordered inputs and lookup maps.** It keeps collection order unless
    source encounter-order metadata is present, then uses that metadata.
-   `keyDefinitions` are indexed by natural ID.
+   `keyDefinitions` are indexed by natural ID, and module-instance owners are
+   indexed by instance ID.
 2. **Resolve readable subgraph and module names.** UI metadata supplies
    subgraph/module aliases. Module definitions supply fallback type names and
    data/control port names. Collision handling is scoped to the corresponding
@@ -137,11 +162,13 @@ The writer runs these phases in order:
 6. **Emit SPF and driver calibration.** Calibration records are grouped by
    module, parameter payloads are decoded from the matching definitions, and
    tag/CalView data is added to SPF files.
-7. **Route cross-subgraph links.** `routeCrossSubgraphLinks()` divides links
-   between same-usecase subgraph-pair files and `interUsecaseLinks.json`.
-   It checks that link owners and usecase memberships can be resolved.
-8. **Emit the ACDB header and debug configuration.** The header is always
-   written; `autogen_config.json` is conditional on debug mode.
+7. **Route cross-subgraph links.** `routeCrossSubgraphLinks()` uses indexed
+   subgraph ownership and usecase membership to route each source-owned link
+   once, either to a same-usecase subgraph-pair file or to
+   `interUsecaseLinks.json`. It checks that link owners and usecase memberships
+   can be resolved.
+8. **Emit the ACDB header and retain-IDs configuration.** The header is always
+   written; `autogen_config.json` is conditional on retain-IDs mode.
 
 ## 5. Payload and key/value conversions
 
@@ -150,16 +177,56 @@ The writer runs these phases in order:
 SPF property, driver property, SPF calibration, VCPM, and driver calibration
 values are binary `payload` fields in `DownloadEntities`. The writer calls
 `simplifyPayload(payload, structure, debug)` with the corresponding property,
-parameter, or element structure. It parses the binary value, recursively maps
-elements into JSON values, and rejects missing/malformed definitions and
-duplicate element names. In debug mode encoded values can retain `hex` and
-`valueName`; production output omits those optional details.
+parameter, or element structure. This boolean selects retain-IDs projection at
+the CLI boundary. It parses the binary value, recursively maps elements into
+JSON values, and rejects missing/malformed definitions and duplicate element
+names. Retain-IDs output can include encoded values with `hex` and `valueName`;
+production output omits those optional details.
 
-Reverse conversion performs the inverse in `encodePayload(value, structure,
-label)`: it maps JSON values against the definition's elements, then calls the
-existing parameter serializer. This is why a payload issue should be checked
-against both the emitted property/parameter name and its matching definition
-structure.
+For calibration payloads, the writer enables a separate hexadecimal value
+projection for these paths:
+
+- SPF `calibration[].params`;
+- tag `tkvs[].params`;
+- driver calibration instance `params`; and
+- inline VCPM `calibration[].params`.
+
+This projection applies recursively to every scalar `ConfigElement` in structs
+and arrays. Its JSON `value` uses the element's encoded bit pattern with a
+`0x` prefix, uppercase digits, and the element's full encoded width. It is
+independent of production versus retain-IDs mode. Retain-IDs output may keep a
+resolved `valueName` as `{value, valueName}`; if no name is resolved, the
+`value` stays a string. It omits a duplicate `hex` field because `value` already
+contains that encoding. If encoded bits are unavailable for a calibration
+element, the writer fails instead of emitting a non-hex value. Property
+payloads continue using the regular retain-IDs/production projection.
+
+The hex string exists only at the JSON boundary. The database stores
+calibration `payload` bytes, not strings such as `"0x3F800000"`:
+
+```text
+--qwsp / --awsp:   input bytes -> database payload bytes -> JSON hex values
+--json2qact / --json2arc: JSON hex values -> database payload bytes -> output bytes
+```
+
+On reverse conversion, the calibration readers mark these payload contexts
+when calling `encodePayload(value, structure, label)`. The mapper validates the
+hex value and its width against the matching element definition, retains its
+encoded bits in the internal element representation, and derives the semantic
+scalar needed for definition-driven calculations such as formula-sized arrays.
+It passes an explicit encoded-value option to `serializeParameterData`; only
+the marked calibration calls write the retained bits directly. A legacy
+retain-IDs object uses its `hex` field for exact bits when present. Existing
+decimal/plain calibration values without encoded metadata continue through the
+semantic-value serializer path for backward compatibility. The normal API
+serializer callers leave this option disabled.
+
+Using the retained bits at the JSON-to-payload boundary avoids converting
+through a floating-point or signed numeric representation before the payload
+bytes enter the existing database workflow. After that point, normal ACDB and
+workspace serializers write the stored payload bytes. This is why a payload
+issue should be checked against both the emitted parameter name and its
+matching definition structure.
 
 ### Key/value strings
 
@@ -189,8 +256,9 @@ The builder's high-level order is: validate required workspace documents;
 register IDs already present in the tree; read subgraphs and match module
 definitions/instances; read usecases, graph links, and containers; read SPF,
 driver, and VCPM calibration; then construct `DownloadEntities`. Existing IDs
-are registered from UI metadata and debug-only IDs in subgraph and calibration
-files. The generated `autogen_config.json` is not consumed by this builder.
+are registered from UI metadata and retain-IDs-only IDs in subgraph and
+calibration files. The generated `autogen_config.json` is not consumed by this
+builder.
 The smaller `read*` methods handle each domain area. The builder does not query
 the database; newly needed IDs are requested from its
 `NaturalIdGenerationPort`.

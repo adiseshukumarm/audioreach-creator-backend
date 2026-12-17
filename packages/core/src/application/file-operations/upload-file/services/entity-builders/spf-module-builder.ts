@@ -40,6 +40,7 @@ import type {ParsedAcdb} from '../../models/parsed-acdb.js';
 import {CalibrationDataBuilder} from './calibration-data-builder.js';
 import {TagDataBuilder} from './tag-data-builder.js';
 import type {TagData} from '../../../../../domain/entities/usecase-data/module/entities/spf-module-tag-data.js';
+import {BinaryUtils} from '../../../../../shared/utilities/binary-utils.js';
 
 /**
  * Information about active control ports per module instance
@@ -487,13 +488,40 @@ export class SpfModuleBuilder {
           config => config.spfModuleInstanceId === moduleInstance.instanceId,
         );
 
-        const moduleDefinition = spfModuleDefinitions.find(
+        const processorId = containerProcessorMap?.get(moduleInfo.containerId);
+        if (processorId === undefined) {
+          throw new Error(
+            `No processor ID found for container ${BinaryUtils.toHexString(moduleInfo.containerId)}.`,
+          );
+        }
+
+        const moduleDefinitions = spfModuleDefinitions.filter(
           def => def.id === moduleInstance.moduleId,
         );
-
-        if (!moduleDefinition) {
+        if (moduleDefinitions.length === 0) {
           throw new Error(
-            `Module definition not found for ID: ${moduleInstance.moduleId}`,
+            `Module definition ${BinaryUtils.toHexString(moduleInstance.moduleId)} is missing.`,
+          );
+        }
+
+        const processorDefinitions = moduleDefinitions.filter(def =>
+          def.processors?.includes(processorId),
+        );
+        let moduleDefinition: AwspSpfModuleDefinition;
+        if (processorDefinitions.length === 1) {
+          moduleDefinition = processorDefinitions[0]!;
+        } else if (processorDefinitions.length > 1) {
+          throw new Error(
+            `Module definition ${BinaryUtils.toHexString(moduleInstance.moduleId)} is ambiguous for processor ${BinaryUtils.toHexString(processorId)}.`,
+          );
+        } else if (
+          moduleDefinitions.length === 1 &&
+          moduleDefinitions[0]!.processors?.length === 0
+        ) {
+          moduleDefinition = moduleDefinitions[0]!;
+        } else {
+          throw new Error(
+            `Module definition ${BinaryUtils.toHexString(moduleInstance.moduleId)} has no variant for processor ${BinaryUtils.toHexString(processorId)}.`,
           );
         }
 
@@ -508,7 +536,7 @@ export class SpfModuleBuilder {
           moduleInfo,
           fileSystemId,
           portStrategy,
-          containerProcessorMap,
+          processorId,
           moduleDefinition,
           activeControlPortInfo,
           modulePropertyConfig,
@@ -561,7 +589,7 @@ export class SpfModuleBuilder {
     moduleInfo: SpfModuleInfo,
     fileSystemId: number,
     portStrategy: ModulePortStrategy,
-    containerProcessorMap: Map<number, number>,
+    processorId: number,
     moduleDefinition: AwspSpfModuleDefinition,
     activeControlPortInfo: ActiveControlPortInfo,
     modulePropertyConfig: ModulePropertyConfig,
@@ -569,14 +597,6 @@ export class SpfModuleBuilder {
     // Get foreign key mappings
     const subgraphSystemId = this.getSubgraphSystemId(moduleInfo.subgraphId);
     const containerSystemId = this.getContainerSystemId(moduleInfo.containerId);
-
-    // Get processor ID from container-processor map
-    const processorId = containerProcessorMap?.get(moduleInfo.containerId);
-    if (processorId === undefined) {
-      throw new Error(
-        `No processor ID found for container ${moduleInfo.containerId}`,
-      );
-    }
 
     const definitionSystemId = this.getDefinitionSystemId(
       processorId,

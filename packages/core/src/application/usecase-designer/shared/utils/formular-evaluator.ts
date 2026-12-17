@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 /**
- * Evaluates an `arrayLenFormulaStr` expression and returns the numeric result.
+ * Evaluates an `arrayLenFormulaStr` expression and returns the resulting
+ * array item count. Shared by the parser and serializer so both agree.
  *
  * Supported syntax:
  * - Arithmetic operators: `+`, `-`, `*`, `/` (see division note below)
@@ -22,9 +23,27 @@
  * `((xover_filter_order)/3 + 1)*5*2 + ...` would give 33.33 instead of 30 for
  * xover_filter_order=1 and the parser would read past the payload.
  *
- * Throws on any parse or evaluation error (unknown variable, division by zero, etc.).
+ * The final result is an item count: fractions truncate and zero/negative
+ * results mean an empty array (e.g. MFC's `num_channels = -1`, meaning
+ * "native", sizes `channel_type[num_channels]` to 0 items). Intermediate
+ * terms may still be negative or fractional.
+ *
+ * Throws on any parse or evaluation error (unknown variable, division by zero,
+ * etc.) or when the result is not finite (e.g. `sqrt(-1)`).
  */
 export function evaluateFormula(
+  formula: string,
+  variables: Map<string, number>,
+): number {
+  const result = evaluateExpression(formula, variables);
+  if (!Number.isFinite(result)) {
+    throw new Error(`Array length formula evaluated to ${result}`);
+  }
+  return Math.max(0, Math.trunc(result));
+}
+
+/** Raw arithmetic evaluation of `formula`; see {@link evaluateFormula}. */
+function evaluateExpression(
   formula: string,
   variables: Map<string, number>,
 ): number {
